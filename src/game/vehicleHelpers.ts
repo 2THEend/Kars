@@ -52,6 +52,8 @@ export interface CarTuningConfig {
   maxSteeringAngle: number;
   /** Steering input ramp speed (rad/s equivalent factor). */
   steeringResponse: number;
+  /** Steering input ramp time in seconds to reach ~95% of full lock. */
+  steeringRampSeconds?: number;
   /** Aerodynamic downforce coefficient (N per (m/s)^2). */
   downforce: number;
   /** Linear air drag damping on the chassis rigid body. */
@@ -66,12 +68,16 @@ export interface CarTuningConfig {
   chaseCameraOffset: Vec3;
   /** Chase camera look-ahead offset relative to car position. */
   chaseLookOffset: Vec3;
-  /** Chase camera exponential follow responsiveness. */
+  /** Chase camera exponential follow responsiveness (position drag). */
   chaseFollowSpeed: number;
+  /** Chase camera look-target follow responsiveness. */
+  chaseLookFollowSpeed?: number;
   /** Base field of view (degrees) for chase camera. */
   baseFov: number;
   /** Extra FOV added at high speed (degrees). */
   maxSpeedFovBoost: number;
+  /** Speed (km/h) at which maximum FOV kick is reached. */
+  maxFovSpeedKmh?: number;
 }
 
 export interface DrivingInputState {
@@ -239,4 +245,46 @@ export function computeDownforceMagnitude(speedMs: number, downforceCoeff: numbe
 export function formatSpeedKmh(speedMs: number): number {
   if (!Number.isFinite(speedMs)) return 0;
   return Math.round(Math.abs(speedMs) * 3.6);
+}
+
+/**
+ * Smoothly lerps current steering angle toward targetSteering so turning from
+ * center to full lock settles smoothly (~95%) over `rampSeconds` (default 0.2s).
+ */
+export function smoothSteering(
+  currentSteering: number,
+  targetSteering: number,
+  dt: number,
+  rampSeconds = 0.2,
+): number {
+  if (!Number.isFinite(dt) || dt <= 0) return currentSteering;
+  const safeRamp = Math.max(0.05, Number.isFinite(rampSeconds) ? rampSeconds : 0.2);
+  // 1 - exp(-3) ~= 0.9502 reached at t === rampSeconds
+  const alpha = 1 - Math.exp((-3 / safeRamp) * dt);
+  return currentSteering + (targetSteering - currentSteering) * alpha;
+}
+
+/**
+ * Computes frame-rate-independent lerp factor for weighted chase camera drag.
+ */
+export function computeCameraFollowAlpha(followSpeed: number, dt: number): number {
+  if (!Number.isFinite(dt) || dt <= 0) return 0;
+  if (!Number.isFinite(followSpeed) || followSpeed <= 0) return 0;
+  return Math.min(1, 1 - Math.exp(-followSpeed * dt));
+}
+
+/**
+ * Maps current speed (km/h) to a dynamic chase camera FOV between baseFov (e.g. 60)
+ * and baseFov + maxFovBoost (capped at 80 deg for distortion-free speed kick).
+ */
+export function computeTargetFov(
+  speedKmh: number,
+  baseFov = 60,
+  maxFovBoost = 18,
+  maxSpeedKmh = 140,
+): number {
+  if (!Number.isFinite(speedKmh) || speedKmh <= 0) return baseFov;
+  const safeMaxSpeed = Math.max(10, maxSpeedKmh);
+  const t = Math.min(1, Math.max(0, speedKmh / safeMaxSpeed));
+  return Math.min(80, baseFov + t * maxFovBoost);
 }

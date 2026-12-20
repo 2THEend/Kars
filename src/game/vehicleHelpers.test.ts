@@ -5,6 +5,9 @@ import {
   computeDriveCommands,
   computeDownforceMagnitude,
   formatSpeedKmh,
+  smoothSteering,
+  computeTargetFov,
+  computeCameraFollowAlpha,
   type CarTuningConfig,
 } from './vehicleHelpers';
 
@@ -103,4 +106,36 @@ test('formatSpeedKmh converts m/s to rounded non-negative km/h', () => {
   assert.equal(formatSpeedKmh(10), 36);
   assert.equal(formatSpeedKmh(-27.7778), 100);
   assert.equal(formatSpeedKmh(Number.NaN), 0);
+});
+
+test('smoothSteering ramps gradually and settles ~95% in 0.2s', () => {
+  let steering = 0;
+  const target = 0.52;
+  const dt = 1 / 60;
+
+  // One frame should move smoothly, never snap instantaneously
+  steering = smoothSteering(steering, target, dt, 0.2);
+  assert.ok(steering > 0.05 && steering < 0.2);
+
+  // After 12 frames (0.2s total at 60 Hz), steering should be ~95% of target
+  for (let i = 1; i < 12; i++) {
+    steering = smoothSteering(steering, target, dt, 0.2);
+  }
+  assert.ok(steering > target * 0.92 && steering < target);
+  assert.equal(smoothSteering(0.25, target, 0, 0.2), 0.25);
+});
+
+test('computeTargetFov ramps from 60 deg up to capped high-speed FOV', () => {
+  assert.equal(computeTargetFov(0, 60, 18, 140), 60);
+  const mid = computeTargetFov(70, 60, 18, 140);
+  assert.ok(mid > 68 && mid < 70);
+  assert.equal(computeTargetFov(140, 60, 18, 140), 78);
+  assert.equal(computeTargetFov(300, 60, 25, 140), 80); // hard cap at 80
+});
+
+test('computeCameraFollowAlpha stays bounded between 0 and 1', () => {
+  assert.equal(computeCameraFollowAlpha(4.8, 0), 0);
+  const alpha = computeCameraFollowAlpha(4.8, 1 / 60);
+  assert.ok(alpha > 0.05 && alpha < 0.12);
+  assert.ok(computeCameraFollowAlpha(4.8, 10) <= 1);
 });

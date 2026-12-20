@@ -18,6 +18,9 @@ import {
   computeDriveCommands,
   computeDownforceMagnitude,
   formatSpeedKmh,
+  smoothSteering,
+  computeCameraFollowAlpha,
+  computeTargetFov,
   type CarTuningConfig,
   type DrivingInputState,
 } from './vehicleHelpers';
@@ -53,7 +56,8 @@ export const CAR_CONFIG: CarTuningConfig = {
   brakeForce: 165, // braking impulse per wheel
   handbrakeForce: 280, // rear handbrake locking impulse
   maxSteeringAngle: 0.52, // radians (~30 deg)
-  steeringResponse: 9.0, // steering ramp responsiveness
+  steeringResponse: 15.0, // steering ramp responsiveness fallback
+  steeringRampSeconds: 0.2, // seconds to reach ~95% full lock
   downforce: 2.6, // aerodynamic downforce coeff (N / (m/s)^2)
   linearDamping: 0.08, // aerodynamic drag
   angularDamping: 0.72, // pitch/roll/yaw stability
@@ -66,11 +70,13 @@ export const CAR_CONFIG: CarTuningConfig = {
     { id: 'rl', isFront: false, isSteer: false, isDrive: true, xFactor: -0.82, yOffset: 0.0, zFactor: 0.6 },
     { id: 'rr', isFront: false, isSteer: false, isDrive: true, xFactor: 0.82, yOffset: 0.0, zFactor: 0.6 },
   ],
-  chaseCameraOffset: { x: 0, y: 3.1, z: 8.2 }, // behind (+Z) and slightly above (+Y)
-  chaseLookOffset: { x: 0, y: 0.75, z: -2.0 }, // look ahead along nose (-Z)
-  chaseFollowSpeed: 6.8, // exponential lerp speed
-  baseFov: 55, // deg
-  maxSpeedFovBoost: 9, // deg added near top speed
+  chaseCameraOffset: { x: 0, y: 0.55, z: 6.1 }, // low cinematic chase (~1.25 m above ground behind trunk)
+  chaseLookOffset: { x: 0, y: 0.35, z: -4.5 }, // look forward over decklid toward the horizon
+  chaseFollowSpeed: 4.8, // weighty smooth drag lerp speed
+  chaseLookFollowSpeed: 8.5, // slightly tighter target tracking for stable framing
+  baseFov: 60, // deg at standstill
+  maxSpeedFovBoost: 18, // deg added at high speed (60 -> 78 deg)
+  maxFovSpeedKmh: 140, // km/h where max FOV kick is reached
 };
 
 export type CarLoadState = 'idle' | 'loading' | 'slow' | 'loaded' | 'error';
@@ -128,11 +134,18 @@ export async function loadCarModel(url: string): Promise<THREE.Group> {
   const gltf = await sharedGltfLoader.loadAsync(url);
   const rawModel = gltf.scene;
 
-  // Enable shadow casting & receiving on every mesh in the car hierarchy
+  // Enable shadow casting & receiving and enhance metallic/clearcoat reflection richness
   rawModel.traverse((child) => {
     if (child instanceof THREE.Mesh) {
       child.castShadow = true;
       child.receiveShadow = true;
+      const mats = Array.isArray(child.material) ? child.material : [child.material];
+      for (const mat of mats) {
+        if (mat instanceof THREE.MeshStandardMaterial) {
+          mat.envMapIntensity = mat.roughness < 0.55 ? 1.45 : 1.1;
+          mat.needsUpdate = true;
+        }
+      }
     }
   });
 
@@ -238,7 +251,7 @@ export async function createRacingBaseWorld({
 
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.0;
+  renderer.toneMappingExposure = 1.2;
   renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
   renderer.setSize(initialWidth, initialHeight);
   renderer.shadowMap.enabled = !isSoftwareGl;
@@ -267,6 +280,7 @@ export async function createRacingBaseWorld({
   const pmremGenerator = new THREE.PMREMGenerator(renderer);
   const envTarget = pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
   scene.environment = envTarget.texture;
+  scene.environmentIntensity = 1.25;
   pmremGenerator.dispose();
 
   // OrbitControls for Overview / Track Eye / Top Down inspection
@@ -296,22 +310,22 @@ export async function createRacingBaseWorld({
   const _carQuat = new THREE.Quaternion();
   const _chaseDesiredPos = new THREE.Vector3();
   const _chaseDesiredLook = new THREE.Vector3();
-  const _shadowOffset = new THREE.Vector3(24, 38, 18);
+  const _shadowOffset = new THREE.Vector3(26, 26, 20);
 
   const cancelTransition = () => {
     transitionActive = false;
   };
   controls.addEventListener('start', cancelTransition);
 
-  // 2. Lighting: AmbientLight + DirectionalLight (+ cool HemisphereLight for sky/ground contrast)
-  const ambientLight = new THREE.AmbientLight(0xdbe6f2, 0.3);
+  // 2. Lighting: AmbientLight + cool HemisphereLight + warm raking DirectionalLight
+  const ambientLight = new THREE.AmbientLight(0xdbe6f2, 0.24);
   scene.add(ambientLight);
 
-  const hemiLight = new THREE.HemisphereLight(0xd8e8fa, 0x525b66, 0.46);
+  const hemiLight = new THREE.HemisphereLight(0xcce2ff, 0x46505c, 0.42);
   hemiLight.position.set(0, 60, 0);
   scene.add(hemiLight);
 
-  const directionalLight = new THREE.DirectionalLight(0xfff4e0, 1.45);
+  const directionalLight = new THREE.DirectionalLight(0xfff1d6, 1.55);
   directionalLight.position.copy(_shadowOffset);
   directionalLight.castShadow = !isSoftwareGl;
   directionalLight.shadow.mapSize.set(1024, 1024);
@@ -385,13 +399,14 @@ export async function createRacingBaseWorld({
   groundGeometry.rotateX(-Math.PI / 2);
 
   const groundMaterial = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
+    color: 0xe6ebf2,
     map: groundTextures.colorMap,
     roughnessMap: groundTextures.roughnessMap,
     bumpMap: groundTextures.bumpMap,
     bumpScale: 0.015,
     roughness: 1.0,
     metalness: 0.04,
+    envMapIntensity: 0.35,
   });
 
   const groundMesh = new THREE.Mesh(groundGeometry, groundMaterial);
@@ -404,9 +419,10 @@ export async function createRacingBaseWorld({
   const apronGeometry = new THREE.PlaneGeometry(900, 900, 1, 1);
   apronGeometry.rotateX(-Math.PI / 2);
   const apronMaterial = new THREE.MeshStandardMaterial({
-    color: 0xbcc7d2,
+    color: 0xb0bcc9,
     roughness: 0.96,
     metalness: 0.0,
+    envMapIntensity: 0.2,
   });
   const apronMesh = new THREE.Mesh(apronGeometry, apronMaterial);
   apronMesh.position.y = WORLD_CONFIG.groundHalfThickness - 0.12;
@@ -622,16 +638,20 @@ export async function createRacingBaseWorld({
     }
 
     if (activePresetId === 'chase') {
+      const portraitPullbackZ = camera.aspect < 0.85 ? 2.1 : 0;
+      const portraitLiftY = camera.aspect < 0.85 ? 0.55 : 0;
       camera.position.set(
         CAR_CONFIG.chaseCameraOffset.x,
-        spawnCenterY + CAR_CONFIG.chaseCameraOffset.y,
-        CAR_CONFIG.chaseCameraOffset.z,
+        Math.max(1.2, spawnCenterY + CAR_CONFIG.chaseCameraOffset.y + portraitLiftY),
+        CAR_CONFIG.chaseCameraOffset.z + portraitPullbackZ,
       );
       controls.target.set(
         CAR_CONFIG.chaseLookOffset.x,
         spawnCenterY + CAR_CONFIG.chaseLookOffset.y,
         CAR_CONFIG.chaseLookOffset.z,
       );
+      camera.fov = CAR_CONFIG.baseFov;
+      camera.updateProjectionMatrix();
       controls.update();
     }
   };
@@ -793,12 +813,14 @@ export async function createRacingBaseWorld({
       vehicleController = controller;
       contactShadowMesh.visible = true;
 
-      // Snap chase camera cleanly behind the newly spawned car
+      // Snap chase camera cleanly behind the newly spawned car at low cinematic angle
       if (activePresetId === 'chase') {
+        const portraitPullbackZ = camera.aspect < 0.85 ? 2.1 : 0;
+        const portraitLiftY = camera.aspect < 0.85 ? 0.55 : 0;
         camera.position.set(
           WORLD_CONFIG.carPosition.x + CAR_CONFIG.chaseCameraOffset.x,
-          spawnCenterY + CAR_CONFIG.chaseCameraOffset.y,
-          WORLD_CONFIG.carPosition.z + CAR_CONFIG.chaseCameraOffset.z,
+          Math.max(1.2, spawnCenterY + CAR_CONFIG.chaseCameraOffset.y + portraitLiftY),
+          WORLD_CONFIG.carPosition.z + CAR_CONFIG.chaseCameraOffset.z + portraitPullbackZ,
         );
         controls.target.set(
           WORLD_CONFIG.carPosition.x + CAR_CONFIG.chaseLookOffset.x,
@@ -905,9 +927,13 @@ export async function createRacingBaseWorld({
     const cmd = computeDriveCommands(input, signedSpeed, CAR_CONFIG, -1);
     currentDirectionLabel = cmd.directionLabel;
 
-    // Smooth steering angle ramp for natural arcade/sim feel
-    const steerLerp = 1 - Math.exp(-CAR_CONFIG.steeringResponse * dt);
-    currentSteering += (cmd.targetSteering - currentSteering) * steerLerp;
+    // Smooth analog steering ramp (~0.2s from center to full lock)
+    currentSteering = smoothSteering(
+      currentSteering,
+      cmd.targetSteering,
+      dt,
+      CAR_CONFIG.steeringRampSeconds ?? 0.2,
+    );
 
     CAR_CONFIG.wheelPositions.forEach((spec, index) => {
       if (spec.isSteer) {
@@ -966,18 +992,20 @@ export async function createRacingBaseWorld({
       contactShadowMesh.position.set(t.x, 0.04, t.z);
       contactShadowMesh.rotation.y = _shadowEuler.y;
 
-      // Smooth follow chase camera behind and slightly above the car
+      // Low cinematic chase camera with weighty Vector3.lerp drag & speed-reactive FOV kick
       if (activePresetId === 'chase') {
+        const portraitPullbackZ = camera.aspect < 0.85 ? 2.1 : 0;
+        const portraitLiftY = camera.aspect < 0.85 ? 0.55 : 0;
         _chaseDesiredPos
           .set(
             CAR_CONFIG.chaseCameraOffset.x,
-            CAR_CONFIG.chaseCameraOffset.y,
-            CAR_CONFIG.chaseCameraOffset.z,
+            CAR_CONFIG.chaseCameraOffset.y + portraitLiftY,
+            CAR_CONFIG.chaseCameraOffset.z + portraitPullbackZ,
           )
           .applyQuaternion(_carQuat)
           .add(_carPos);
-        // Never dip below ground clearance during suspension bounce
-        _chaseDesiredPos.y = Math.max(1.6, _chaseDesiredPos.y);
+        // Keep ~1.2m minimum clearance off the tarmac during suspension compression
+        _chaseDesiredPos.y = Math.max(1.2, _chaseDesiredPos.y);
 
         _chaseDesiredLook
           .set(
@@ -990,16 +1018,25 @@ export async function createRacingBaseWorld({
 
         const safeDt = Math.min(Math.max(dt, 0), 0.05);
         const followAlpha = isSoftwareGl
-          ? 0.45
-          : 1 - Math.exp(-CAR_CONFIG.chaseFollowSpeed * safeDt);
+          ? 0.35
+          : computeCameraFollowAlpha(CAR_CONFIG.chaseFollowSpeed, safeDt);
+        const lookAlpha = isSoftwareGl
+          ? 0.55
+          : computeCameraFollowAlpha(CAR_CONFIG.chaseLookFollowSpeed ?? 8.5, safeDt);
         camera.position.lerp(_chaseDesiredPos, followAlpha);
-        controls.target.lerp(_chaseDesiredLook, followAlpha);
+        controls.target.lerp(_chaseDesiredLook, lookAlpha);
 
-        // Subtle speed-reactive FOV widening
-        const speedNorm = Math.min(1, Math.abs(currentSpeedMs) / 40);
-        const targetFov = CAR_CONFIG.baseFov + speedNorm * CAR_CONFIG.maxSpeedFovBoost;
+        // Speed-driven FOV kick from speedometer (60 deg base up to ~78 deg max)
+        const speedKmh = formatSpeedKmh(currentSpeedMs);
+        const targetFov = computeTargetFov(
+          speedKmh,
+          CAR_CONFIG.baseFov,
+          CAR_CONFIG.maxSpeedFovBoost,
+          CAR_CONFIG.maxFovSpeedKmh ?? 140,
+        );
         if (Math.abs(camera.fov - targetFov) > 0.05) {
-          camera.fov = THREE.MathUtils.damp(camera.fov, targetFov, 4.5, safeDt);
+          const fovAlpha = isSoftwareGl ? 0.35 : computeCameraFollowAlpha(4.2, safeDt);
+          camera.fov = THREE.MathUtils.lerp(camera.fov, targetFov, fovAlpha);
           camera.updateProjectionMatrix();
         }
       }
@@ -1060,14 +1097,17 @@ export async function createRacingBaseWorld({
         const r = chassisBody.rotation();
         _carPos.set(t.x, t.y, t.z);
         _carQuat.set(r.x, r.y, r.z, r.w);
+        const portraitPullbackZ = camera.aspect < 0.85 ? 2.1 : 0;
+        const portraitLiftY = camera.aspect < 0.85 ? 0.55 : 0;
         _chaseDesiredPos
           .set(
             CAR_CONFIG.chaseCameraOffset.x,
-            CAR_CONFIG.chaseCameraOffset.y,
-            CAR_CONFIG.chaseCameraOffset.z,
+            CAR_CONFIG.chaseCameraOffset.y + portraitLiftY,
+            CAR_CONFIG.chaseCameraOffset.z + portraitPullbackZ,
           )
           .applyQuaternion(_carQuat)
           .add(_carPos);
+        _chaseDesiredPos.y = Math.max(1.2, _chaseDesiredPos.y);
         _chaseDesiredLook
           .set(
             CAR_CONFIG.chaseLookOffset.x,

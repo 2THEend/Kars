@@ -61,7 +61,7 @@ export function PWAInstallButton() {
                   id="ios-install-title"
                   className="font-display text-base font-semibold text-white"
                 >
-                  Install Gridline on iPhone / iPad
+                  Install Kars on iPhone / iPad
                 </h2>
                 <button
                   type="button"
@@ -82,7 +82,7 @@ export function PWAInstallButton() {
                   <strong className="text-white">Add to Home Screen</strong>.
                 </li>
                 <li>
-                  Launch <strong className="text-white">Gridline</strong> from your home screen
+                  Launch <strong className="text-white">Kars</strong> from your home screen
                   to play full screen without browser bars.
                 </li>
               </ol>

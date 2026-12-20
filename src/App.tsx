@@ -187,7 +187,7 @@ export default function App() {
       {!ready && !errorMessage && (
         <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-[#dce5ee] text-slate-800 pointer-events-none">
           <h1 className="font-display text-2xl font-semibold tracking-tight text-slate-900">
-            Gridline Physics Base
+            Kars
           </h1>
           <p className="mt-2 text-sm text-slate-600">
             Initializing Three.js scene and Rapier3D physics world
@@ -220,7 +220,7 @@ export default function App() {
         <header className="min-w-0 max-w-[calc(100%-116px)] sm:max-w-sm">
           <div className="inline-block max-w-full px-3 py-2 sm:px-4 sm:py-2.5 rounded-xl bg-[#10151e]/88 border border-white/10 shadow-lg">
             <h1 className="font-display text-sm sm:text-lg font-semibold tracking-wide text-white leading-tight truncate">
-              Gridline Physics Base
+              Kars
             </h1>
             <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 sm:gap-x-2 gap-y-0.5 text-[11px] sm:text-xs text-slate-300 tabular-nums">
               <span className="truncate">{telemetry.configName}</span>

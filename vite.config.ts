@@ -22,10 +22,10 @@ export default defineConfig(() => {
         ],
         manifest: {
           id: '/',
-          name: 'Gridline Physics Base',
-          short_name: 'Gridline',
+          name: 'Kars',
+          short_name: 'Kars',
           description:
-            'Foundational 3D racing environment built with Three.js, Rapier3D physics, and Vite.',
+            '3D web racing game built with Three.js, Rapier3D physics, and Vite.',
           theme_color: '#10151e',
           background_color: '#10151e',
           display: 'standalone',

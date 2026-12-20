@@ -60,8 +60,8 @@ export const CAMERA_PRESETS: Record<CameraPresetId, CameraPreset> = {
   chase: {
     id: 'chase',
     label: 'Chase',
-    position: { x: 0, y: 2.8, z: -5.4 },
-    target: { x: 0, y: 0.9, z: -14.8 },
+    position: { x: 0, y: 1.25, z: -5.9 },
+    target: { x: 0, y: 1.05, z: -16.5 },
   },
   overview: {
     id: 'overview',
