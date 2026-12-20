@@ -1,5 +1,4 @@
 import * as THREE from 'three';
-import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import RAPIER from '@dimforge/rapier3d-compat';
@@ -18,12 +17,29 @@ import {
   computeDriveCommands,
   computeDownforceMagnitude,
   formatSpeedKmh,
-  smoothSteering,
-  computeCameraFollowAlpha,
-  computeTargetFov,
+  stepAnalogSteering,
+  clampCameraPitch,
+  computeSpringArmTarget,
+  computeCarCameraDistance,
+  stepSpringDamper,
+  computeVelocityAlignedYaw,
+  computeDynamicChaseParams,
+  computeBodyTiltTargets,
+  computeAntiRollTorque,
+  type SpringDamperState,
   type CarTuningConfig,
   type DrivingInputState,
 } from './vehicleHelpers';
+import {
+  separateCarWheels,
+  stepWheelSpinAngle,
+  computeWheelForwardSpeed,
+  type DetachedWheelRig,
+} from './wheelSeparation';
+import {
+  createTireSmokeSystem,
+  computeDriftSlipIntensity,
+} from './tireSmoke';
 import { createGroundTextures, createOriginRingTexture } from './textures';
 
 /**
@@ -56,8 +72,9 @@ export const CAR_CONFIG: CarTuningConfig = {
   brakeForce: 165, // braking impulse per wheel
   handbrakeForce: 280, // rear handbrake locking impulse
   maxSteeringAngle: 0.52, // radians (~30 deg)
-  steeringResponse: 15.0, // steering ramp responsiveness fallback
-  steeringRampSeconds: 0.2, // seconds to reach ~95% full lock
+  steeringResponse: 15.0, // legacy fallback
+  steeringRampSeconds: 0.2, // legacy fallback
+  steeringLerpFactor: 0.1, // analog steering drag per 60 Hz step (current += (target - current) * 0.1)
   downforce: 2.6, // aerodynamic downforce coeff (N / (m/s)^2)
   linearDamping: 0.08, // aerodynamic drag
   angularDamping: 0.72, // pitch/roll/yaw stability
@@ -70,13 +87,17 @@ export const CAR_CONFIG: CarTuningConfig = {
     { id: 'rl', isFront: false, isSteer: false, isDrive: true, xFactor: -0.82, yOffset: 0.0, zFactor: 0.6 },
     { id: 'rr', isFront: false, isSteer: false, isDrive: true, xFactor: 0.82, yOffset: 0.0, zFactor: 0.6 },
   ],
-  chaseCameraOffset: { x: 0, y: 0.55, z: 6.1 }, // low cinematic chase (~1.25 m above ground behind trunk)
-  chaseLookOffset: { x: 0, y: 0.35, z: -4.5 }, // look forward over decklid toward the horizon
-  chaseFollowSpeed: 4.8, // weighty smooth drag lerp speed
-  chaseLookFollowSpeed: 8.5, // slightly tighter target tracking for stable framing
-  baseFov: 60, // deg at standstill
-  maxSpeedFovBoost: 18, // deg added at high speed (60 -> 78 deg)
-  maxFovSpeedKmh: 140, // km/h where max FOV kick is reached
+  chaseCameraOffset: { x: 0, y: 1.5, z: 5.3 }, // computed from car height at 60 deg FOV (~40% height)
+  chaseLookOffset: { x: 0, y: 0.72, z: -2.5 }, // look ~2.5m ahead and slightly above ground
+  chaseFollowSpeed: 6.0,
+  chaseLookFollowSpeed: 9.0,
+  springArmDistance: 5.3, // refined dynamically from loaded carHeight / (0.40 * 2 * tan(30))
+  springArmHeight: 1.5, // ~1.5m above ground
+  chaseDragFactor: 0.09, // moderate smooth follow drag (never swings beside car)
+  baseFov: 60, // fixed vertical FOV 60 deg
+  maxSpeedFovBoost: 0, // no FOV zoom-out (keep apparent size constant)
+  fovKickPerKmh: 0,
+  maxFov: 60,
 };
 
 export type CarLoadState = 'idle' | 'loading' | 'slow' | 'loaded' | 'error';
@@ -96,6 +117,8 @@ export interface WorldTelemetry {
   directionLabel: 'N' | 'D' | 'R';
   configName: string;
   carReady: boolean;
+  cameraFov: number;
+  cameraYawOffset: number;
 }
 
 export interface WorldController {
@@ -112,6 +135,8 @@ export interface WorldController {
     cameraPreset: CameraPresetId;
     speedKmh: number;
     carReady: boolean;
+    cameraFov: number;
+    cameraYawOffset: number;
   };
   dispose(): void;
 }
@@ -172,6 +197,10 @@ export async function loadCarModel(url: string): Promise<THREE.Group> {
   const finalBox = new THREE.Box3().setFromObject(carGroup);
   const finalSize = finalBox.getSize(new THREE.Vector3());
   carGroup.userData.size = finalSize;
+
+  // Separate all 4 wheel meshes (tire, rim, brake disc + non-spinning caliper) from chassis
+  const detachedWheels = separateCarWheels(carGroup, CAR_CONFIG.wheelRadius);
+  carGroup.userData.detachedWheels = detachedWheels;
 
   return carGroup;
 }
@@ -259,6 +288,8 @@ export async function createRacingBaseWorld({
   renderer.domElement.style.display = 'block';
   renderer.domElement.style.width = '100%';
   renderer.domElement.style.height = '100%';
+  renderer.domElement.style.touchAction = 'none';
+  renderer.domElement.style.cursor = 'grab';
   renderer.domElement.setAttribute('data-testid', 'racing-canvas');
   renderer.domElement.setAttribute('aria-label', '3D racing ground and Rapier physics viewport');
 
@@ -283,20 +314,63 @@ export async function createRacingBaseWorld({
   scene.environmentIntensity = 1.25;
   pmremGenerator.dispose();
 
-  // OrbitControls for Overview / Track Eye / Top Down inspection
-  const controls = new OrbitControls(camera, renderer.domElement);
-  controls.target.set(defaultPreset.target.x, defaultPreset.target.y, defaultPreset.target.z);
-  controls.enableDamping = !isSoftwareGl;
-  controls.dampingFactor = 0.07;
-  controls.maxPolarAngle = Math.PI * 0.485;
-  controls.minDistance = 4;
-  controls.maxDistance = 120;
-  controls.update();
+  // SpringArm free-look offsets (updated by pointer drag, relative to car yaw)
+  let cameraYawOffset = 0;
+  let cameraPitchOffset = 0;
+  let activeLookPointerId: number | null = null;
+  let lastPointerX = 0;
+  let lastPointerY = 0;
+  let lastLookInteractionMs = 0;
+
+  const onCanvasPointerDown = (event: PointerEvent) => {
+    if (activeLookPointerId !== null) return;
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    activeLookPointerId = event.pointerId;
+    lastPointerX = event.clientX;
+    lastPointerY = event.clientY;
+    lastLookInteractionMs = performance.now();
+    renderer.domElement.setPointerCapture?.(event.pointerId);
+    renderer.domElement.style.cursor = 'grabbing';
+  };
+
+  const onCanvasPointerMove = (event: PointerEvent) => {
+    if (activeLookPointerId !== event.pointerId) return;
+    const dx = event.clientX - lastPointerX;
+    const dy = event.clientY - lastPointerY;
+    lastPointerX = event.clientX;
+    lastPointerY = event.clientY;
+    lastLookInteractionMs = performance.now();
+
+    const sensitivity = event.pointerType === 'touch' ? 0.0065 : 0.005;
+    cameraYawOffset -= dx * sensitivity;
+    cameraPitchOffset = clampCameraPitch(cameraPitchOffset + dy * sensitivity, -0.18, 0.85);
+  };
+
+  const onCanvasPointerUp = (event: PointerEvent) => {
+    if (activeLookPointerId !== event.pointerId) return;
+    if (renderer.domElement.hasPointerCapture?.(event.pointerId)) {
+      renderer.domElement.releasePointerCapture(event.pointerId);
+    }
+    activeLookPointerId = null;
+    renderer.domElement.style.cursor = 'grab';
+    lastLookInteractionMs = performance.now();
+  };
+
+  renderer.domElement.addEventListener('pointerdown', onCanvasPointerDown);
+  renderer.domElement.addEventListener('pointermove', onCanvasPointerMove);
+  renderer.domElement.addEventListener('pointerup', onCanvasPointerUp);
+  renderer.domElement.addEventListener('pointercancel', onCanvasPointerUp);
 
   // Pre-allocated camera & math helpers (zero allocations inside render loop)
-  let activePresetId: CameraPresetId = 'chase';
-  let transitionActive = false;
-  const _targetCamPos = new THREE.Vector3(
+  const activePresetId: CameraPresetId = 'chase';
+  const _carPos = new THREE.Vector3(
+    WORLD_CONFIG.carPosition.x,
+    0.7,
+    WORLD_CONFIG.carPosition.z,
+  );
+  const _carQuat = new THREE.Quaternion();
+  const _carEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+  const _targetCameraPos = new THREE.Vector3(
     defaultPreset.position.x,
     defaultPreset.position.y,
     defaultPreset.position.z,
@@ -306,16 +380,30 @@ export async function createRacingBaseWorld({
     defaultPreset.target.y,
     defaultPreset.target.z,
   );
-  const _carPos = new THREE.Vector3();
-  const _carQuat = new THREE.Quaternion();
-  const _chaseDesiredPos = new THREE.Vector3();
-  const _chaseDesiredLook = new THREE.Vector3();
+  const _currentLookAt = new THREE.Vector3(
+    defaultPreset.target.x,
+    defaultPreset.target.y,
+    defaultPreset.target.z,
+  );
+  camera.up.set(0, 1, 0);
+  camera.lookAt(_currentLookAt);
   const _shadowOffset = new THREE.Vector3(26, 26, 20);
-
-  const cancelTransition = () => {
-    transitionActive = false;
-  };
-  controls.addEventListener('start', cancelTransition);
+  const _axisY = new THREE.Vector3(0, 1, 0);
+  const _carForwardWorld = new THREE.Vector3(0, 0, -1);
+  const _carRightWorld = new THREE.Vector3(1, 0, 0);
+  const _smoothedFollowQuat = new THREE.Quaternion();
+  const _targetFollowQuat = new THREE.Quaternion();
+  const _followYawEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+  const _antiRollEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+  const _antiRollQuat = new THREE.Quaternion();
+  const _antiRollTorqueWorld = new THREE.Vector3();
+  const _steerQuat = new THREE.Quaternion();
+  const _wheelLocalFallback = new THREE.Vector3();
+  const _wheelHardPointTmp = { x: 0, y: 0, z: 0 };
+  const _smokeEmitPoints: Array<{ x: number; y: number; z: number }> = [
+    { x: 0, y: 0.08, z: 0 },
+    { x: 0, y: 0.08, z: 0 },
+  ];
 
   // 2. Lighting: AmbientLight + cool HemisphereLight + warm raking DirectionalLight
   const ambientLight = new THREE.AmbientLight(0xdbe6f2, 0.24);
@@ -344,7 +432,6 @@ export async function createRacingBaseWorld({
   // 3. Initialize Rapier physics world
   await RAPIER.init();
   if (disposed) {
-    controls.dispose();
     envTarget.dispose();
     renderer.dispose();
     return {
@@ -361,6 +448,8 @@ export async function createRacingBaseWorld({
         cameraPreset: 'chase',
         speedKmh: 0,
         carReady: false,
+        cameraFov: CAR_CONFIG.baseFov,
+        cameraYawOffset: 0,
       }),
       dispose: () => undefined,
     };
@@ -537,24 +626,42 @@ export async function createRacingBaseWorld({
   syncGround();
 
   // ---------------------------------------------------------------------------
-  // Procedural soft contact shadow beneath the chassis (grounds tires clearly on all devices)
+  // Stronger procedural contact shadow beneath the chassis + 4 darker tire contact pads
   const contactShadowCanvas = document.createElement('canvas');
   contactShadowCanvas.width = 256;
   contactShadowCanvas.height = 512;
   const csCtx = contactShadowCanvas.getContext('2d');
   if (csCtx) {
     csCtx.clearRect(0, 0, 256, 512);
-    const grad = csCtx.createRadialGradient(128, 256, 36, 128, 256, 220);
-    grad.addColorStop(0, 'rgba(15, 23, 42, 0.56)');
-    grad.addColorStop(0.58, 'rgba(15, 23, 42, 0.34)');
+    // Deep ambient occlusion core beneath floor pan and sills
+    const grad = csCtx.createRadialGradient(128, 256, 42, 128, 256, 228);
+    grad.addColorStop(0, 'rgba(6, 10, 18, 0.84)');
+    grad.addColorStop(0.55, 'rgba(10, 16, 28, 0.56)');
+    grad.addColorStop(0.84, 'rgba(15, 23, 42, 0.18)');
     grad.addColorStop(1, 'rgba(15, 23, 42, 0.0)');
     csCtx.save();
     csCtx.translate(128, 256);
-    csCtx.scale(0.56, 1.0);
+    csCtx.scale(0.54, 1.0);
     csCtx.translate(-128, -256);
     csCtx.fillStyle = grad;
     csCtx.fillRect(0, 0, 256, 512);
     csCtx.restore();
+
+    // 4 tight tire contact footprints for extra planted weight
+    const pads: Array<[number, number]> = [
+      [62, 118],
+      [194, 118],
+      [62, 382],
+      [194, 382],
+    ];
+    for (const [px, py] of pads) {
+      const pGrad = csCtx.createRadialGradient(px, py, 8, px, py, 44);
+      pGrad.addColorStop(0, 'rgba(2, 6, 14, 0.88)');
+      pGrad.addColorStop(0.6, 'rgba(4, 8, 16, 0.45)');
+      pGrad.addColorStop(1, 'rgba(4, 8, 16, 0)');
+      csCtx.fillStyle = pGrad;
+      csCtx.fillRect(px - 44, py - 44, 88, 88);
+    }
   }
   const contactShadowTex = new THREE.CanvasTexture(contactShadowCanvas);
   const contactShadowGeo = new THREE.PlaneGeometry(2.55, 5.25);
@@ -574,17 +681,89 @@ export async function createRacingBaseWorld({
   scene.add(contactShadowMesh);
   const _shadowEuler = new THREE.Euler(0, 0, 0, 'YXZ');
 
+  // Pooled drifting tire smoke emitted behind rear wheel contact patches
+  const tireSmoke = createTireSmokeSystem(84);
+  scene.add(tireSmoke.group);
+
   // Set 2 + Set 3: Car GLB loading + DynamicRayCastVehicleController physics
   // ---------------------------------------------------------------------------
   let loadedCarGroup: THREE.Group | null = null;
   let chassisVisualGroup: THREE.Group | null = null;
+  let bodyTiltGroup: THREE.Group | null = null;
+  let bodyRollSpring: SpringDamperState = { value: 0, velocity: 0 };
+  let bodyPitchSpring: SpringDamperState = { value: 0, velocity: 0 };
+  let prevForwardSpeedMs = 0;
+  let computedBaseCamDistance = CAR_CONFIG.springArmDistance ?? 5.3;
+  let detachedWheels: DetachedWheelRig[] = [];
+  let chassisVisualOffsetY = -0.7;
   let chassisBody: RAPIER.RigidBody | null = null;
   let vehicleController: RAPIER.DynamicRayCastVehicleController | null = null;
   let spawnCenterY = 0.7;
-  let currentSteering = 0;
+  let currentSteeringValue = 0; // analog steering normalized [-1, 1]
   let currentSpeedMs = 0;
   let currentDirectionLabel: 'N' | 'D' | 'R' = 'N';
   let carSlowTimer: number | null = null;
+
+  // Syncs all 4 detached Three.js wheel rigs directly from Rapier DynamicRayCastVehicleController
+  const syncDetachedWheels = (dt: number) => {
+    if (!vehicleController || !chassisBody || detachedWheels.length === 0) return;
+
+    const bt = chassisBody.translation();
+    const br = chassisBody.rotation();
+    _carPos.set(bt.x, bt.y, bt.z);
+    _carQuat.set(br.x, br.y, br.z, br.w);
+
+    // Derive wheel roll strictly from ACTUAL chassis linear velocity along car forward (-Z),
+    // never from throttle input. When parked (or micro-jitter < 0.08 m/s), wheels stay still.
+    const linvel = chassisBody.linvel();
+    _carForwardWorld.set(0, 0, -1).applyQuaternion(_carQuat);
+    const speedAlongNose = computeWheelForwardSpeed(linvel, _carForwardWorld, 0.08);
+    const handbrakeLocked = keyboardInput.handbrake || touchInput.handbrake;
+
+    for (const wheel of detachedWheels) {
+      const idx = wheel.index;
+      const hardPoint = vehicleController.wheelHardPoint(idx, _wheelHardPointTmp);
+      const suspLen =
+        vehicleController.wheelSuspensionLength(idx) ?? CAR_CONFIG.suspensionRestLength;
+      const steerAngle = wheel.isFront ? (vehicleController.wheelSteering(idx) ?? 0) : 0;
+
+      if (hardPoint) {
+        // Keep horizontal X/Z flush with the GLB's sculpted fender arches while driving
+        // vertical wheel travel directly from Rapier's dynamic suspension compression.
+        const radiusAdjust = CAR_CONFIG.wheelRadius - wheel.radius;
+        _wheelLocalFallback
+          .set(wheel.localHubCenter.x, -suspLen - radiusAdjust, wheel.localHubCenter.z)
+          .applyQuaternion(_carQuat)
+          .add(_carPos);
+        wheel.root.position.copy(_wheelLocalFallback);
+      } else {
+        _wheelLocalFallback
+          .set(
+            wheel.localHubCenter.x,
+            wheel.localHubCenter.y + chassisVisualOffsetY,
+            wheel.localHubCenter.z,
+          )
+          .applyQuaternion(_carQuat)
+          .add(_carPos);
+        wheel.root.position.copy(_wheelLocalFallback);
+      }
+
+      // Steer front wheels around local Y axis relative to chassis orientation
+      _steerQuat.setFromAxisAngle(_axisY, steerAngle);
+      wheel.root.quaternion.copy(_carQuat).multiply(_steerQuat);
+
+      // Spin tire, rim & brake disc around local X axis based on vehicle speed
+      const locked = handbrakeLocked && !wheel.isFront;
+      wheel.spinAngle = stepWheelSpinAngle(
+        wheel.spinAngle,
+        speedAlongNose,
+        wheel.radius,
+        dt,
+        locked,
+      );
+      wheel.spin.rotation.x = wheel.spinAngle;
+    }
+  };
 
   // Combined keyboard + mobile touch input state
   const keyboardInput: DrivingInputState = {
@@ -618,9 +797,20 @@ export async function createRacingBaseWorld({
     chassisBody.setAngvel({ x: 0, y: 0, z: 0 }, true);
     chassisBody.resetForces(true);
     chassisBody.resetTorques(true);
-    currentSteering = 0;
+    currentSteeringValue = 0;
     currentSpeedMs = 0;
+    prevForwardSpeedMs = 0;
+    bodyRollSpring = { value: 0, velocity: 0 };
+    bodyPitchSpring = { value: 0, velocity: 0 };
     currentDirectionLabel = 'N';
+    cameraYawOffset = 0;
+    cameraPitchOffset = 0;
+    _smoothedFollowQuat.identity();
+    tireSmoke.reset();
+
+    if (bodyTiltGroup) {
+      bodyTiltGroup.rotation.set(0, 0, 0);
+    }
 
     for (let i = 0; i < vehicleController.numWheels(); i++) {
       vehicleController.setWheelEngineForce(i, 0);
@@ -637,23 +827,33 @@ export async function createRacingBaseWorld({
       );
     }
 
-    if (activePresetId === 'chase') {
-      const portraitPullbackZ = camera.aspect < 0.85 ? 2.1 : 0;
-      const portraitLiftY = camera.aspect < 0.85 ? 0.55 : 0;
-      camera.position.set(
-        CAR_CONFIG.chaseCameraOffset.x,
-        Math.max(1.2, spawnCenterY + CAR_CONFIG.chaseCameraOffset.y + portraitLiftY),
-        CAR_CONFIG.chaseCameraOffset.z + portraitPullbackZ,
-      );
-      controls.target.set(
-        CAR_CONFIG.chaseLookOffset.x,
-        spawnCenterY + CAR_CONFIG.chaseLookOffset.y,
-        CAR_CONFIG.chaseLookOffset.z,
-      );
-      camera.fov = CAR_CONFIG.baseFov;
-      camera.updateProjectionMatrix();
-      controls.update();
+    for (const wheel of detachedWheels) {
+      wheel.spinAngle = 0;
+      wheel.spin.rotation.x = 0;
     }
+    syncDetachedWheels(0);
+
+    const armDist =
+      computedBaseCamDistance + (camera.aspect < 0.85 ? 2.6 : 0);
+    const armHeight =
+      (CAR_CONFIG.springArmHeight ?? 1.5) + (camera.aspect < 0.85 ? 0.45 : 0);
+    const snapArm = computeSpringArmTarget({
+      carPos: { x: 0, y: 0, z: 0 },
+      carYaw: 0,
+      yawOffset: 0,
+      pitchOffset: 0,
+      distance: armDist,
+      height: armHeight,
+      pivotYOffset: 0,
+      lookAhead: 2.5,
+      lookAtYOffset: 0.72,
+    });
+    camera.position.set(snapArm.cameraPos.x, snapArm.cameraPos.y, snapArm.cameraPos.z);
+    _currentLookAt.set(snapArm.lookAtPos.x, snapArm.lookAtPos.y, snapArm.lookAtPos.z);
+    camera.fov = CAR_CONFIG.baseFov;
+    camera.updateProjectionMatrix();
+    camera.up.set(0, 1, 0);
+    camera.lookAt(_currentLookAt);
   };
 
   const handleKeyChange = (event: KeyboardEvent, pressed: boolean) => {
@@ -799,38 +999,73 @@ export async function createRacingBaseWorld({
         );
       });
 
-      // Wrap the loaded GLTF model in a chassis-synced group offset so tires touch y = 0
+      // Wrap the BODY mesh only (excluding detached wheels) inside a tilt pivot
+      // placed exactly at the car's center of mass (colliderLocalOffset)
       const visualWrapper = new THREE.Group();
       visualWrapper.name = 'car_chassis_synced_group';
-      carGroup.position.set(0, geom.visualOffsetY, 0);
-      visualWrapper.add(carGroup);
+      const tiltPivot = new THREE.Group();
+      tiltPivot.name = 'car_body_tilt_com_pivot';
+      const comLocal = geom.colliderLocalOffset;
+      tiltPivot.position.set(comLocal.x, comLocal.y, comLocal.z);
+      carGroup.position.set(
+        -comLocal.x,
+        geom.visualOffsetY - comLocal.y,
+        -comLocal.z,
+      );
+      tiltPivot.add(carGroup);
+      visualWrapper.add(tiltPivot);
       syncObjectTransform(visualWrapper, body.translation(), body.rotation(), 0);
       scene.add(visualWrapper);
 
+      // Attach all 4 detached wheel rigs directly to the main scene
+      const wheels = (carGroup.userData.detachedWheels as DetachedWheelRig[] | undefined) ?? [];
+      for (const wheel of wheels) {
+        scene.add(wheel.root);
+      }
+
+      // Compute exact chase distance from carHeight / (0.40 * 2 * tan(FOV/2))
+      // measured from the rear bumper face (half car length behind center)
+      computedBaseCamDistance =
+        computeCarCameraDistance(size.y, CAR_CONFIG.baseFov, 0.4) + size.z * 0.5;
+
       loadedCarGroup = carGroup;
       chassisVisualGroup = visualWrapper;
+      bodyTiltGroup = tiltPivot;
+      detachedWheels = wheels;
+      chassisVisualOffsetY = geom.visualOffsetY;
       chassisBody = body;
       vehicleController = controller;
       contactShadowMesh.visible = true;
+      _smoothedFollowQuat.identity();
 
-      // Snap chase camera cleanly behind the newly spawned car at low cinematic angle
-      if (activePresetId === 'chase') {
-        const portraitPullbackZ = camera.aspect < 0.85 ? 2.1 : 0;
-        const portraitLiftY = camera.aspect < 0.85 ? 0.55 : 0;
-        camera.position.set(
-          WORLD_CONFIG.carPosition.x + CAR_CONFIG.chaseCameraOffset.x,
-          Math.max(1.2, spawnCenterY + CAR_CONFIG.chaseCameraOffset.y + portraitLiftY),
-          WORLD_CONFIG.carPosition.z + CAR_CONFIG.chaseCameraOffset.z + portraitPullbackZ,
-        );
-        controls.target.set(
-          WORLD_CONFIG.carPosition.x + CAR_CONFIG.chaseLookOffset.x,
-          spawnCenterY + CAR_CONFIG.chaseLookOffset.y,
-          WORLD_CONFIG.carPosition.z + CAR_CONFIG.chaseLookOffset.z,
-        );
-        controls.update();
-      }
+      syncDetachedWheels(0);
 
-      console.log('Car loaded', size);
+      // Snap chase camera (~40% car height at 60 deg FOV, ~1.5m above ground, looking 2.5m ahead)
+      const armDist =
+        computedBaseCamDistance + (camera.aspect < 0.85 ? 2.6 : 0);
+      const armHeight =
+        (CAR_CONFIG.springArmHeight ?? 1.5) + (camera.aspect < 0.85 ? 0.45 : 0);
+      const snapArm = computeSpringArmTarget({
+        carPos: {
+          x: WORLD_CONFIG.carPosition.x,
+          y: 0,
+          z: WORLD_CONFIG.carPosition.z,
+        },
+        carYaw: 0,
+        yawOffset: 0,
+        pitchOffset: 0,
+        distance: armDist,
+        height: armHeight,
+        pivotYOffset: 0,
+        lookAhead: 2.5,
+        lookAtYOffset: 0.72,
+      });
+      camera.position.set(snapArm.cameraPos.x, snapArm.cameraPos.y, snapArm.cameraPos.z);
+      _currentLookAt.set(snapArm.lookAtPos.x, snapArm.lookAtPos.y, snapArm.lookAtPos.z);
+      camera.up.set(0, 1, 0);
+      camera.lookAt(_currentLookAt);
+
+      console.log('Car loaded', size, `detached wheels: ${wheels.length}`);
       onCarStatus?.({
         state: 'loaded',
         size: { x: size.x, y: size.y, z: size.z },
@@ -889,6 +1124,8 @@ export async function createRacingBaseWorld({
       directionLabel: currentDirectionLabel,
       configName: CAR_CONFIG.name,
       carReady: Boolean(chassisBody && vehicleController),
+      cameraFov: Number(camera.fov.toFixed(1)),
+      cameraYawOffset: Number(cameraYawOffset.toFixed(3)),
     });
   };
 
@@ -927,17 +1164,19 @@ export async function createRacingBaseWorld({
     const cmd = computeDriveCommands(input, signedSpeed, CAR_CONFIG, -1);
     currentDirectionLabel = cmd.directionLabel;
 
-    // Smooth analog steering ramp (~0.2s from center to full lock)
-    currentSteering = smoothSteering(
-      currentSteering,
-      cmd.targetSteering,
-      dt,
-      CAR_CONFIG.steeringRampSeconds ?? 0.2,
+    // Analog steering smoothing (fixed 60 Hz step):
+    // currentSteeringValue += (targetSteeringValue - currentSteeringValue) * 0.1
+    const targetSteeringValue = (input.left ? 1 : 0) - (input.right ? 1 : 0);
+    currentSteeringValue = stepAnalogSteering(
+      currentSteeringValue,
+      targetSteeringValue,
+      CAR_CONFIG.steeringLerpFactor ?? 0.1,
     );
+    const steeringAngleRad = currentSteeringValue * CAR_CONFIG.maxSteeringAngle;
 
     CAR_CONFIG.wheelPositions.forEach((spec, index) => {
       if (spec.isSteer) {
-        vehicleController!.setWheelSteering(index, currentSteering);
+        vehicleController!.setWheelSteering(index, steeringAngleRad);
       }
       if (spec.isDrive) {
         vehicleController!.setWheelEngineForce(index, cmd.engineForce);
@@ -948,12 +1187,56 @@ export async function createRacingBaseWorld({
       );
     });
 
-    // Apply aerodynamic downforce for high-speed planting
+    // Apply aerodynamic downforce & anti-roll stabilization so the car never tips onto two wheels
     const downforce = computeDownforceMagnitude(signedSpeed, CAR_CONFIG.downforce);
     chassisBody.resetForces(true);
+    chassisBody.resetTorques(true);
     if (downforce > 0) {
       chassisBody.addForce({ x: 0, y: -downforce, z: 0 }, true);
     }
+
+    const br = chassisBody.rotation();
+    const av = chassisBody.angvel();
+    _antiRollQuat.set(br.x, br.y, br.z, br.w);
+    _antiRollEuler.setFromQuaternion(_antiRollQuat, 'YXZ');
+    const maxPhysRoll = (8 * Math.PI) / 180;
+    const maxPhysPitch = (6 * Math.PI) / 180;
+    if (
+      Math.abs(_antiRollEuler.z) > maxPhysRoll ||
+      Math.abs(_antiRollEuler.x) > maxPhysPitch
+    ) {
+      _antiRollEuler.z = Math.max(-maxPhysRoll, Math.min(maxPhysRoll, _antiRollEuler.z));
+      _antiRollEuler.x = Math.max(-maxPhysPitch, Math.min(maxPhysPitch, _antiRollEuler.x));
+      _antiRollQuat.setFromEuler(_antiRollEuler);
+      chassisBody.setRotation(
+        {
+          x: _antiRollQuat.x,
+          y: _antiRollQuat.y,
+          z: _antiRollQuat.z,
+          w: _antiRollQuat.w,
+        },
+        true,
+      );
+      chassisBody.setAngvel({ x: av.x * 0.4, y: av.y, z: av.z * 0.4 }, true);
+    }
+
+    const antiRollLocal = computeAntiRollTorque({
+      rollRad: _antiRollEuler.z,
+      pitchRad: _antiRollEuler.x,
+      angvelX: av.x,
+      angvelZ: av.z,
+    });
+    _antiRollTorqueWorld
+      .set(antiRollLocal.x, 0, antiRollLocal.z)
+      .applyAxisAngle(_axisY, _antiRollEuler.y);
+    chassisBody.addTorque(
+      {
+        x: _antiRollTorqueWorld.x,
+        y: 0,
+        z: _antiRollTorqueWorld.z,
+      },
+      true,
+    );
 
     vehicleController.updateVehicle(dt);
   }
@@ -987,82 +1270,141 @@ export async function createRacingBaseWorld({
       directionalLight.target.position.copy(_carPos);
       directionalLight.position.copy(_carPos).add(_shadowOffset);
 
-      // Keep soft radial contact shadow grounded flat on y = 0.04 following car heading
+      // Sync all 4 detached wheel meshes (world pos, steering Y, rolling X from real velocity)
+      const safeDt = Math.min(Math.max(dt, 0), 0.05);
+      syncDetachedWheels(safeDt);
+
+      // Compute world basis & real velocity for body tilt, drift smoke, and velocity-aligned camera
+      const linvel = chassisBody.linvel();
+      const angvel = chassisBody.angvel();
+      _carForwardWorld.set(0, 0, -1).applyQuaternion(_carQuat);
+      _carRightWorld.set(1, 0, 0).applyQuaternion(_carQuat);
+      const actualForwardSpeedMs = computeWheelForwardSpeed(linvel, _carForwardWorld, 0.05);
+      const forwardAccelMs2 =
+        safeDt > 0.001
+          ? Math.max(-18, Math.min(18, (actualForwardSpeedMs - prevForwardSpeedMs) / safeDt))
+          : 0;
+      prevForwardSpeedMs = actualForwardSpeedMs;
+
+      // Spring-damper visual body roll & pitch pivoted at center of mass
+      // (clamped: roll +/-3.5 deg, pitch +1 deg accel / -2 deg brake)
+      if (bodyTiltGroup) {
+        const tiltTargets = computeBodyTiltTargets({
+          steeringNormalized: currentSteeringValue,
+          forwardSpeedMs: actualForwardSpeedMs,
+          forwardAccelMs2,
+          yawRateRadS: angvel.y,
+        });
+        bodyRollSpring = stepSpringDamper(bodyRollSpring, tiltTargets.rollZ, safeDt, 72, 13);
+        bodyPitchSpring = stepSpringDamper(bodyPitchSpring, tiltTargets.pitchX, safeDt, 82, 14);
+        const DEG = Math.PI / 180;
+        const clampedRoll = Math.max(-3.5 * DEG, Math.min(3.5 * DEG, bodyRollSpring.value));
+        const clampedPitch = Math.max(-2.0 * DEG, Math.min(1.0 * DEG, bodyPitchSpring.value));
+        bodyRollSpring.value = clampedRoll;
+        bodyPitchSpring.value = clampedPitch;
+        bodyTiltGroup.rotation.set(clampedPitch, 0, clampedRoll);
+      }
+
+      // Emit soft tire smoke behind both rear wheel contact patches while drifting / handbraking
+      const driftInput = getCombinedInput();
+      const slipIntensity = computeDriftSlipIntensity({
+        linvel,
+        forwardWorld: _carForwardWorld,
+        rightWorld: _carRightWorld,
+        handbrake: driftInput.handbrake,
+      });
+      if (detachedWheels.length >= 4) {
+        const rlPos = detachedWheels[2].root.position;
+        const rrPos = detachedWheels[3].root.position;
+        _smokeEmitPoints[0].x = rlPos.x;
+        _smokeEmitPoints[0].y = 0.06;
+        _smokeEmitPoints[0].z = rlPos.z;
+        _smokeEmitPoints[1].x = rrPos.x;
+        _smokeEmitPoints[1].y = 0.06;
+        _smokeEmitPoints[1].z = rrPos.z;
+        tireSmoke.update(safeDt, slipIntensity, _smokeEmitPoints, linvel);
+      }
+
+      // Keep strong radial + 4-tire contact shadow grounded flat on y = 0.04 following car heading
       _shadowEuler.setFromQuaternion(_carQuat, 'YXZ');
       contactShadowMesh.position.set(t.x, 0.04, t.z);
       contactShadowMesh.rotation.y = _shadowEuler.y;
 
-      // Low cinematic chase camera with weighty Vector3.lerp drag & speed-reactive FOV kick
-      if (activePresetId === 'chase') {
-        const portraitPullbackZ = camera.aspect < 0.85 ? 2.1 : 0;
-        const portraitLiftY = camera.aspect < 0.85 ? 0.55 : 0;
-        _chaseDesiredPos
-          .set(
-            CAR_CONFIG.chaseCameraOffset.x,
-            CAR_CONFIG.chaseCameraOffset.y + portraitLiftY,
-            CAR_CONFIG.chaseCameraOffset.z + portraitPullbackZ,
-          )
-          .applyQuaternion(_carQuat)
-          .add(_carPos);
-        // Keep ~1.2m minimum clearance off the tarmac during suspension compression
-        _chaseDesiredPos.y = Math.max(1.2, _chaseDesiredPos.y);
+      // Velocity-aligned chase camera (follows velocity ONLY when > 5 km/h, clamped lag)
+      // Constant ~60 deg vertical FOV, max +6% pullback so apparent car size stays ~38-40%
+      _carEuler.setFromQuaternion(_carQuat, 'YXZ');
+      const speedKmh = formatSpeedKmh(currentSpeedMs);
 
-        _chaseDesiredLook
-          .set(
-            CAR_CONFIG.chaseLookOffset.x,
-            CAR_CONFIG.chaseLookOffset.y,
-            CAR_CONFIG.chaseLookOffset.z,
-          )
-          .applyQuaternion(_carQuat)
-          .add(_carPos);
+      const idleSeconds = (nowMs - lastLookInteractionMs) / 1000;
+      if (activeLookPointerId === null && idleSeconds > 2.0 && speedKmh > 6) {
+        const recenterAlpha = 1 - Math.exp(-0.65 * safeDt);
+        cameraYawOffset += (0 - cameraYawOffset) * recenterAlpha;
+      }
 
-        const safeDt = Math.min(Math.max(dt, 0), 0.05);
-        const followAlpha = isSoftwareGl
-          ? 0.35
-          : computeCameraFollowAlpha(CAR_CONFIG.chaseFollowSpeed, safeDt);
-        const lookAlpha = isSoftwareGl
-          ? 0.55
-          : computeCameraFollowAlpha(CAR_CONFIG.chaseLookFollowSpeed ?? 8.5, safeDt);
-        camera.position.lerp(_chaseDesiredPos, followAlpha);
-        controls.target.lerp(_chaseDesiredLook, lookAlpha);
+      const velocityTargetYaw = computeVelocityAlignedYaw({
+        headingYaw: _carEuler.y,
+        linvel,
+        forwardWorld: _carForwardWorld,
+      });
+      _targetFollowQuat.setFromAxisAngle(_axisY, velocityTargetYaw);
+      const rotSlerpAlpha = isSoftwareGl
+        ? 0.28
+        : 1 - Math.exp(-5.5 * safeDt);
+      _smoothedFollowQuat.slerp(_targetFollowQuat, rotSlerpAlpha);
+      _followYawEuler.setFromQuaternion(_smoothedFollowQuat, 'YXZ');
 
-        // Speed-driven FOV kick from speedometer (60 deg base up to ~78 deg max)
-        const speedKmh = formatSpeedKmh(currentSpeedMs);
-        const targetFov = computeTargetFov(
-          speedKmh,
-          CAR_CONFIG.baseFov,
-          CAR_CONFIG.maxSpeedFovBoost,
-          CAR_CONFIG.maxFovSpeedKmh ?? 140,
-        );
-        if (Math.abs(camera.fov - targetFov) > 0.05) {
-          const fovAlpha = isSoftwareGl ? 0.35 : computeCameraFollowAlpha(4.2, safeDt);
-          camera.fov = THREE.MathUtils.lerp(camera.fov, targetFov, fovAlpha);
-          camera.updateProjectionMatrix();
-        }
+      const dynamicChase = computeDynamicChaseParams({
+        speedKmh,
+        baseDistance: computedBaseCamDistance,
+        maxPullbackRatio: 0.06,
+        baseFov: CAR_CONFIG.baseFov,
+      });
+      const aspectDistPad = camera.aspect < 0.85 ? 2.6 : 0;
+      const aspectHeightPad = camera.aspect < 0.85 ? 0.45 : 0;
+
+      const springArm = computeSpringArmTarget({
+        carPos: { x: t.x, y: 0, z: t.z },
+        carYaw: _followYawEuler.y,
+        yawOffset: cameraYawOffset,
+        pitchOffset: cameraPitchOffset,
+        distance: dynamicChase.distance + aspectDistPad,
+        height: (CAR_CONFIG.springArmHeight ?? 1.5) + aspectHeightPad,
+        minGroundY: 1.05,
+        pivotYOffset: 0,
+        lookAhead: 2.5,
+        lookAtYOffset: 0.72,
+      });
+
+      _targetCameraPos.set(
+        springArm.cameraPos.x,
+        springArm.cameraPos.y,
+        springArm.cameraPos.z,
+      );
+      _targetLookAt.set(
+        springArm.lookAtPos.x,
+        springArm.lookAtPos.y,
+        springArm.lookAtPos.z,
+      );
+
+      const baseDrag = CAR_CONFIG.chaseDragFactor ?? 0.09;
+      const dragAlpha = isSoftwareGl
+        ? Math.min(0.4, baseDrag * 3.0)
+        : 1 - Math.pow(1 - baseDrag, safeDt * 60);
+      const lookAlpha = isSoftwareGl
+        ? 0.46
+        : 1 - Math.pow(1 - Math.min(0.35, baseDrag * 2.5), safeDt * 60);
+
+      camera.position.lerp(_targetCameraPos, dragAlpha);
+      _currentLookAt.lerp(_targetLookAt, lookAlpha);
+      camera.up.set(0, 1, 0);
+      camera.lookAt(_currentLookAt);
+
+      // Keep vertical FOV locked to 60 deg for constant apparent car height
+      if (Math.abs(camera.fov - dynamicChase.fov) > 0.02) {
+        camera.fov = dynamicChase.fov;
+        camera.updateProjectionMatrix();
       }
     }
-
-    // Smooth camera preset transitions for Overview / Track Eye / Top Down
-    if (transitionActive && activePresetId !== 'chase') {
-      const safeDt = Math.min(Math.max(dt, 0), 0.05);
-      const lambda = 6.5;
-      camera.position.x = THREE.MathUtils.damp(camera.position.x, _targetCamPos.x, lambda, safeDt);
-      camera.position.y = THREE.MathUtils.damp(camera.position.y, _targetCamPos.y, lambda, safeDt);
-      camera.position.z = THREE.MathUtils.damp(camera.position.z, _targetCamPos.z, lambda, safeDt);
-      controls.target.x = THREE.MathUtils.damp(controls.target.x, _targetLookAt.x, lambda, safeDt);
-      controls.target.y = THREE.MathUtils.damp(controls.target.y, _targetLookAt.y, lambda, safeDt);
-      controls.target.z = THREE.MathUtils.damp(controls.target.z, _targetLookAt.z, lambda, safeDt);
-
-      const posDist = camera.position.distanceToSquared(_targetCamPos);
-      const tgtDist = controls.target.distanceToSquared(_targetLookAt);
-      if (posDist < 0.002 && tgtDist < 0.002) {
-        camera.position.copy(_targetCamPos);
-        controls.target.copy(_targetLookAt);
-        transitionActive = false;
-      }
-    }
-
-    controls.update();
 
     if (!contextLost) {
       renderer.render(scene, camera);
@@ -1085,64 +1427,9 @@ export async function createRacingBaseWorld({
     frameId = window.requestAnimationFrame(tick);
   }
 
-  const setCameraPreset = (presetId: CameraPresetId) => {
-    const preset = CAMERA_PRESETS[presetId];
-    if (!preset) return;
-    activePresetId = presetId;
-
-    if (presetId === 'chase') {
-      transitionActive = false;
-      if (chassisBody) {
-        const t = chassisBody.translation();
-        const r = chassisBody.rotation();
-        _carPos.set(t.x, t.y, t.z);
-        _carQuat.set(r.x, r.y, r.z, r.w);
-        const portraitPullbackZ = camera.aspect < 0.85 ? 2.1 : 0;
-        const portraitLiftY = camera.aspect < 0.85 ? 0.55 : 0;
-        _chaseDesiredPos
-          .set(
-            CAR_CONFIG.chaseCameraOffset.x,
-            CAR_CONFIG.chaseCameraOffset.y + portraitLiftY,
-            CAR_CONFIG.chaseCameraOffset.z + portraitPullbackZ,
-          )
-          .applyQuaternion(_carQuat)
-          .add(_carPos);
-        _chaseDesiredPos.y = Math.max(1.2, _chaseDesiredPos.y);
-        _chaseDesiredLook
-          .set(
-            CAR_CONFIG.chaseLookOffset.x,
-            CAR_CONFIG.chaseLookOffset.y,
-            CAR_CONFIG.chaseLookOffset.z,
-          )
-          .applyQuaternion(_carQuat)
-          .add(_carPos);
-        if (isSoftwareGl) {
-          camera.position.copy(_chaseDesiredPos);
-          controls.target.copy(_chaseDesiredLook);
-          controls.update();
-          if (!contextLost) renderer.render(scene, camera);
-        }
-      }
-      return;
-    }
-
-    // Reset FOV gently back to base for fixed inspection presets
-    if (camera.fov !== CAR_CONFIG.baseFov) {
-      camera.fov = CAR_CONFIG.baseFov;
-      camera.updateProjectionMatrix();
-    }
-
-    _targetCamPos.set(preset.position.x, preset.position.y, preset.position.z);
-    _targetLookAt.set(preset.target.x, preset.target.y, preset.target.z);
-    if (isSoftwareGl) {
-      camera.position.copy(_targetCamPos);
-      controls.target.copy(_targetLookAt);
-      controls.update();
-      transitionActive = false;
-      if (!contextLost) renderer.render(scene, camera);
-    } else {
-      transitionActive = true;
-    }
+  const setCameraPreset = (_presetId: CameraPresetId) => {
+    cameraYawOffset = 0;
+    cameraPitchOffset = 0;
   };
 
   return {
@@ -1157,7 +1444,8 @@ export async function createRacingBaseWorld({
     },
     setCameraPreset,
     resetView() {
-      setCameraPreset('chase');
+      cameraYawOffset = 0;
+      cameraPitchOffset = 0;
     },
     resetCar() {
       resetCarToOrigin();
@@ -1173,6 +1461,8 @@ export async function createRacingBaseWorld({
         cameraPreset: activePresetId,
         speedKmh: formatSpeedKmh(currentSpeedMs),
         carReady: Boolean(chassisBody && vehicleController),
+        cameraFov: Number(camera.fov.toFixed(1)),
+        cameraYawOffset: Number(cameraYawOffset.toFixed(3)),
       };
     },
     dispose() {
@@ -1187,7 +1477,10 @@ export async function createRacingBaseWorld({
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onWindowBlur);
-      controls.removeEventListener('start', cancelTransition);
+      renderer.domElement.removeEventListener('pointerdown', onCanvasPointerDown);
+      renderer.domElement.removeEventListener('pointermove', onCanvasPointerMove);
+      renderer.domElement.removeEventListener('pointerup', onCanvasPointerUp);
+      renderer.domElement.removeEventListener('pointercancel', onCanvasPointerUp);
       renderer.domElement.removeEventListener('webglcontextlost', handleContextLost);
       renderer.domElement.removeEventListener('webglcontextrestored', handleContextRestored);
 
@@ -1198,7 +1491,16 @@ export async function createRacingBaseWorld({
         loadedCarGroup = null;
       }
 
-      controls.dispose();
+      for (const wheel of detachedWheels) {
+        scene.remove(wheel.root);
+        disposeObjectTree(wheel.root);
+      }
+      detachedWheels = [];
+      bodyTiltGroup = null;
+
+      scene.remove(tireSmoke.group);
+      tireSmoke.dispose();
+
       groundTextures.dispose();
       originRingTex.dispose();
       contactShadowTex.dispose();

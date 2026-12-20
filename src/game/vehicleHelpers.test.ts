@@ -8,6 +8,10 @@ import {
   smoothSteering,
   computeTargetFov,
   computeCameraFollowAlpha,
+  stepAnalogSteering,
+  computeSpeedKmhFov,
+  clampCameraPitch,
+  computeSpringArmTarget,
   type CarTuningConfig,
 } from './vehicleHelpers';
 
@@ -138,4 +142,72 @@ test('computeCameraFollowAlpha stays bounded between 0 and 1', () => {
   const alpha = computeCameraFollowAlpha(4.8, 1 / 60);
   assert.ok(alpha > 0.05 && alpha < 0.12);
   assert.ok(computeCameraFollowAlpha(4.8, 10) <= 1);
+});
+
+test('stepAnalogSteering moves smoothly by lerpFactor toward targetSteeringValue', () => {
+  const s1 = stepAnalogSteering(0, 1, 0.1);
+  assert.ok(Math.abs(s1 - 0.1) < 1e-9);
+  const s2 = stepAnalogSteering(s1, 1, 0.1);
+  assert.ok(Math.abs(s2 - 0.19) < 1e-9);
+  // Returning to center moves back smoothly without snapping
+  const back = stepAnalogSteering(1, 0, 0.1);
+  assert.ok(Math.abs(back - 0.9) < 1e-9);
+});
+
+test('computeSpeedKmhFov implements 60 + speedKmh * 0.1 clamped at 85', () => {
+  assert.equal(computeSpeedKmhFov(0, 60, 0.1, 85), 60);
+  assert.equal(computeSpeedKmhFov(100, 60, 0.1, 85), 70);
+  assert.equal(computeSpeedKmhFov(250, 60, 0.1, 85), 85);
+  assert.equal(computeSpeedKmhFov(400, 60, 0.1, 85), 85);
+  assert.equal(computeSpeedKmhFov(-20, 60, 0.1, 85), 60);
+});
+
+test('computeSpringArmTarget orbits relative to car yaw and clamps pitch safely', () => {
+  const behind = computeSpringArmTarget({
+    carPos: { x: 0, y: 0.7, z: -12 },
+    carYaw: 0,
+    yawOffset: 0,
+    pitchOffset: 0,
+    distance: 5,
+    height: 1.5,
+  });
+  // Directly behind car (+Z relative to nose at -Z)
+  assert.ok(Math.abs(behind.cameraPos.x) < 1e-6);
+  assert.ok(behind.cameraPos.z > -8 && behind.cameraPos.z < -6.5);
+  assert.ok(behind.cameraPos.y > 2.0 && behind.cameraPos.y < 3.0);
+
+  // Dragging 90 deg right orbits camera onto the side (+X)
+  const side = computeSpringArmTarget({
+    carPos: { x: 0, y: 0.7, z: -12 },
+    carYaw: 0,
+    yawOffset: Math.PI / 2,
+    pitchOffset: 0,
+    distance: 5,
+    height: 1.5,
+  });
+  assert.ok(side.cameraPos.x > 4.5);
+  assert.ok(Math.abs(side.cameraPos.z - -12) < 1e-5);
+
+  // Pitch clamped so it never dives below ground clearance
+  assert.equal(clampCameraPitch(-10, -0.18, 0.85), -0.18);
+  assert.equal(clampCameraPitch(10, -0.18, 0.85), 0.85);
+});
+
+test('chase camera uses fixed 4m behind / 1.8m up offset, slightly raised look-at, and 50->60 FOV cap', () => {
+  const arm = computeSpringArmTarget({
+    carPos: { x: 0, y: 0.7, z: -12 },
+    carYaw: 0,
+    yawOffset: 0,
+    pitchOffset: 0,
+    distance: 4.0,
+    height: 1.8,
+  });
+  assert.ok(Math.abs(arm.cameraPos.z - (-12 + 4.0)) < 1e-6);
+  assert.ok(Math.abs(arm.cameraPos.y - (0.7 + 1.8)) < 1e-6);
+  assert.ok(arm.lookAtPos.z < -12); // slightly ahead of car center
+  assert.ok(arm.lookAtPos.y > 0.7); // slightly above car center
+
+  assert.equal(computeSpeedKmhFov(0, 50, 0.05, 60), 50);
+  assert.equal(computeSpeedKmhFov(100, 50, 0.05, 60), 55);
+  assert.equal(computeSpeedKmhFov(300, 50, 0.05, 60), 60);
 });
