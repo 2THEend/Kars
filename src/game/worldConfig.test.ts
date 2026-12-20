@@ -8,6 +8,7 @@ import {
   syncObjectTransform,
   advanceFixedStepAccumulator,
   computeSafeAspect,
+  computeCarNormalization,
 } from './worldConfig';
 
 test('ground rigid body center aligns collider top surface exactly at y = 0', () => {
@@ -86,3 +87,40 @@ test('camera presets are well-formed above the ground plane', () => {
     assert.ok(preset.label.length > 0);
   }
 });
+
+test('computeCarNormalization scales cm-sized models to 4.6m and grounds min.y to 0', () => {
+  // Simulate a Sketchfab sedan exported in centimeters with offset origin
+  const min = { x: -100, y: 12, z: -230 };
+  const max = { x: 100, y: 152, z: 230 };
+  const result = computeCarNormalization(min, max, 4.6);
+
+  assert.ok(Math.abs(result.scale - 0.01) < 1e-9);
+  assert.ok(Math.abs(result.normalizedSize.z - 4.6) < 1e-9);
+  assert.ok(Math.abs(result.normalizedSize.x - 2.0) < 1e-9);
+  assert.ok(Math.abs(result.normalizedSize.y - 1.4) < 1e-9);
+  // Wheel-contact line after scale + offset must sit at y = 0
+  assert.ok(Math.abs(min.y * result.scale + result.offset.y) < 1e-9);
+  // Horizontal center must sit at x = 0, z = 0
+  assert.ok(Math.abs(((min.x + max.x) / 2) * result.scale + result.offset.x) < 1e-9);
+  assert.ok(Math.abs(((min.z + max.z) / 2) * result.scale + result.offset.z) < 1e-9);
+});
+
+test('computeCarNormalization handles X-aligned cars and degenerate boxes safely', () => {
+  const xAligned = computeCarNormalization(
+    { x: -4.0, y: -0.2, z: -1.6 },
+    { x: 5.2, y: 2.6, z: 1.6 },
+    4.6,
+  );
+  assert.ok(Math.abs(xAligned.scale - 0.5) < 1e-9);
+  assert.ok(Math.abs(xAligned.normalizedSize.x - 4.6) < 1e-9);
+  assert.ok(Math.abs(-0.2 * xAligned.scale + xAligned.offset.y) < 1e-9);
+
+  const degenerate = computeCarNormalization(
+    { x: 0, y: 0, z: 0 },
+    { x: 0, y: 0, z: 0 },
+    4.6,
+  );
+  assert.equal(degenerate.scale, 1);
+  assert.deepEqual(degenerate.offset, { x: 0, y: 0, z: 0 });
+});
+

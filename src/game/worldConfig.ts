@@ -16,7 +16,7 @@ export interface SyncTarget {
   quaternion: { set(x: number, y: number, z: number, w: number): unknown };
 }
 
-export type CameraPresetId = 'overview' | 'low' | 'top';
+export type CameraPresetId = 'chase' | 'overview' | 'low' | 'top';
 
 export interface CameraPreset {
   id: CameraPresetId;
@@ -46,9 +46,23 @@ export const WORLD_CONFIG = {
   skyColor: 0xdce5ee,
   /** Neutral gray tarmac/concrete surface base color (hex). */
   groundColor: 0x626a75,
+  /** Served URL for the Mercedes C63 AMG GLB placed under public/models/. */
+  carModelUrl: 'models/mercedes_benz_c63_amg.glb',
+  /** Target real-world car length in meters used for Box3 scale normalization. */
+  carTargetLength: 4.6,
+  /** Initial spawn world position for the car model (clear of origin gizmo). */
+  carPosition: { x: 0, y: 0, z: -12 } as Vec3,
+  /** Timeout threshold (ms) before showing an on-screen slow-load warning. */
+  carLoadWarningMs: 5000,
 } as const;
 
 export const CAMERA_PRESETS: Record<CameraPresetId, CameraPreset> = {
+  chase: {
+    id: 'chase',
+    label: 'Chase',
+    position: { x: 0, y: 2.8, z: -5.4 },
+    target: { x: 0, y: 0.9, z: -14.8 },
+  },
   overview: {
     id: 'overview',
     label: 'Overview',
@@ -153,3 +167,53 @@ export function computeSafeAspect(width: number, height: number): number {
   }
   return width / height;
 }
+
+export interface CarNormalization {
+  scale: number;
+  offset: Vec3;
+  normalizedSize: Vec3;
+}
+
+/**
+ * Computes uniform scale and inner-model translation offset from a raw Box3
+ * so the longest horizontal axis equals `targetLength` (default 4.6 m),
+ * horizontal center sits at local (0, 0), and min.y (wheel-contact line) sits at y = 0.
+ */
+export function computeCarNormalization(
+  min: Vec3,
+  max: Vec3,
+  targetLength = WORLD_CONFIG.carTargetLength,
+): CarNormalization {
+  const sizeX = max.x - min.x;
+  const sizeY = max.y - min.y;
+  const sizeZ = max.z - min.z;
+  const currentLength = Math.max(sizeX, sizeZ);
+
+  if (!Number.isFinite(currentLength) || currentLength <= 0) {
+    return {
+      scale: 1,
+      offset: { x: 0, y: 0, z: 0 },
+      normalizedSize: { x: 0, y: 0, z: 0 },
+    };
+  }
+
+  const scale = targetLength / currentLength;
+  const centerX = ((min.x + max.x) / 2) * scale;
+  const centerZ = ((min.z + max.z) / 2) * scale;
+  const bottomY = min.y * scale;
+
+  return {
+    scale,
+    offset: {
+      x: -centerX,
+      y: -bottomY,
+      z: -centerZ,
+    },
+    normalizedSize: {
+      x: sizeX * scale,
+      y: sizeY * scale,
+      z: sizeZ * scale,
+    },
+  };
+}
+
