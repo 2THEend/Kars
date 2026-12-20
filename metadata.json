@@ -1,0 +1,6 @@
+{
+  "name": "Gridline Physics Base",
+  "description": "Foundational 3D racing environment built with Three.js, Rapier3D physics, and Vite.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
