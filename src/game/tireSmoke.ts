@@ -97,7 +97,7 @@ export interface TireSmokeSystem {
  * Lightweight pooled billboard smoke system emitting soft drifting tire puffs
  * directly behind the rear wheel contact patches. Zero per-frame allocations.
  */
-export function createTireSmokeSystem(poolSize = 84): TireSmokeSystem {
+export function createTireSmokeSystem(poolSize = 48): TireSmokeSystem {
   const group = new THREE.Group();
   group.name = 'tire_smoke_system';
 
@@ -122,10 +122,10 @@ export function createTireSmokeSystem(poolSize = 84): TireSmokeSystem {
       material,
       velocity: new THREE.Vector3(),
       age: 0,
-      maxAge: 1,
-      startScale: 0.45,
-      endScale: 2.1,
-      baseOpacity: 0.42,
+      maxAge: 0.45,
+      startScale: 0.28,
+      endScale: 1.05,
+      baseOpacity: 0.22,
       active: false,
     });
   }
@@ -143,20 +143,20 @@ export function createTireSmokeSystem(poolSize = 84): TireSmokeSystem {
 
     p.active = true;
     p.age = 0;
-    p.maxAge = 0.85 + Math.random() * 0.55;
-    p.startScale = 0.48 + intensity * 0.22 + Math.random() * 0.1;
-    p.endScale = 2.1 + intensity * 1.0 + Math.random() * 0.4;
-    p.baseOpacity = 0.34 + intensity * 0.34;
+    p.maxAge = 0.32 + Math.random() * 0.24;
+    p.startScale = 0.24 + intensity * 0.14 + Math.random() * 0.06;
+    p.endScale = 0.92 + intensity * 0.48 + Math.random() * 0.2;
+    p.baseOpacity = 0.15 + intensity * 0.18;
 
     p.sprite.position.set(
-      origin.x + (Math.random() - 0.5) * 0.18,
-      Math.max(0.14, origin.y + 0.08 + Math.random() * 0.06),
-      origin.z + (Math.random() - 0.5) * 0.18,
+      origin.x + (Math.random() - 0.5) * 0.14,
+      Math.max(0.08, origin.y + 0.04 + Math.random() * 0.04),
+      origin.z + (Math.random() - 0.5) * 0.14,
     );
     p.velocity.set(
-      carVelocity.x * 0.14 + (Math.random() - 0.5) * 0.9,
-      0.7 + Math.random() * 0.65,
-      carVelocity.z * 0.14 + (Math.random() - 0.5) * 0.9,
+      carVelocity.x * 0.12 + (Math.random() - 0.5) * 0.55,
+      0.28 + Math.random() * 0.26,
+      carVelocity.z * 0.12 + (Math.random() - 0.5) * 0.55,
     );
     p.sprite.scale.setScalar(p.startScale);
     p.material.opacity = p.baseOpacity;
@@ -168,9 +168,9 @@ export function createTireSmokeSystem(poolSize = 84): TireSmokeSystem {
     update(dt, intensity, emitPoints, carVelocity) {
       const safeDt = Math.min(Math.max(dt, 0), 0.05);
 
-      if (intensity > 0.05 && emitPoints.length > 0 && safeDt > 0) {
-        // Up to ~32 puffs/sec per rear tire at full drift intensity
-        const ratePerSec = 10 + intensity * 22;
+      if (intensity > 0.08 && emitPoints.length > 0 && safeDt > 0) {
+        // Subtle trail: up to ~12 puffs/sec per rear tire at full drift intensity
+        const ratePerSec = 4 + intensity * 8;
         spawnAccumulator += safeDt * ratePerSec;
         while (spawnAccumulator >= 1) {
           spawnAccumulator -= 1;

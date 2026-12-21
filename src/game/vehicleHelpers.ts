@@ -34,12 +34,16 @@ export interface CarTuningConfig {
   maxSuspensionForce: number;
   /** Longitudinal grip for front tires. */
   frontTireFriction: number;
-  /** Longitudinal grip for rear tires (slightly lower lets rear rotate cleanly). */
+  /** Longitudinal grip for rear tires (high by default for predictable grip). */
   rearTireFriction: number;
+  /** Longitudinal grip for rear tires while DRIFT toggle is active. */
+  driftRearTireFriction?: number;
   /** Lateral friction stiffness multiplier for front tires. */
   frontSideFrictionStiffness: number;
   /** Lateral friction stiffness multiplier for rear tires. */
   rearSideFrictionStiffness: number;
+  /** Lateral friction stiffness multiplier for rear tires while DRIFT toggle is active. */
+  driftRearSideFrictionStiffness?: number;
   /** Forward drive force applied per driven wheel (N). */
   engineForce: number;
   /** Reverse drive force applied per driven wheel (N). */
@@ -62,8 +66,10 @@ export interface CarTuningConfig {
   linearDamping: number;
   /** Angular yaw/pitch/roll damping on the chassis rigid body. */
   angularDamping: number;
-  /** Center-of-mass offset relative to chassis geometric center (meters). */
+  /** Center-of-mass offset relative to chassis geometric center (meters) for collider placement. */
   centerOfMassOffset: Vec3;
+  /** Low physics center-of-mass override in rigid-body local space (keeps collider safely lifted). */
+  physicsCenterOfMassOffset?: Vec3;
   /** Relative layout of the 4 wheels derived from the loaded GLB bounding box. */
   wheelPositions: WheelSpec[];
   /** Chase camera offset behind and above the car (in car local space). */

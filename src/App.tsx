@@ -31,6 +31,7 @@ export default function App() {
     carReady: false,
     cameraFov: CAR_CONFIG.baseFov,
     cameraYawOffset: 0,
+    driftMode: false,
   });
 
   useEffect(() => {
@@ -79,12 +80,26 @@ export default function App() {
     };
   }, []);
 
+  const [driftMode, setDriftMode] = useState(false);
+
   const handleResetCar = useCallback(() => {
     controllerRef.current?.resetCar();
   }, []);
 
   const handleTouchInput = useCallback((partial: Partial<DrivingInputState>) => {
     controllerRef.current?.setTouchInput(partial);
+  }, []);
+
+  const handleToggleDrift = useCallback(() => {
+    setDriftMode((prev) => {
+      const next = !prev;
+      controllerRef.current?.setDriftMode(next);
+      return next;
+    });
+  }, []);
+
+  const handleUserGesture = useCallback(() => {
+    controllerRef.current?.unlockAudio();
   }, []);
 
   const appState = errorMessage ? 'error' : ready ? 'ready' : 'loading';
@@ -104,6 +119,7 @@ export default function App() {
       data-direction={telemetry.directionLabel}
       data-camera-fov={telemetry.cameraFov}
       data-camera-yaw={telemetry.cameraYawOffset}
+      data-drift-mode={driftMode ? 'on' : 'off'}
     >
       {/* Dedicated isolated container for WebGL canvas (drag to free-look) */}
       <div ref={canvasMountRef} className="absolute inset-0 w-full h-full" />
@@ -193,6 +209,9 @@ export default function App() {
       <MobileCarControls
         onInputChange={handleTouchInput}
         onResetCar={handleResetCar}
+        driftActive={driftMode}
+        onToggleDrift={handleToggleDrift}
+        onUserGesture={handleUserGesture}
       />
 
       <OfflineIndicator />

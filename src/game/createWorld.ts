@@ -41,6 +41,10 @@ import {
   computeDriftSlipIntensity,
 } from './tireSmoke';
 import { createGroundTextures, createOriginRingTexture } from './textures';
+import {
+  createEngineAudioController,
+  type EngineSoundSlot,
+} from './engineAudio';
 
 /**
  * Tweak this single value (radians) if the loaded GLB nose doesn't match -Z.
@@ -55,30 +59,33 @@ export const carRotationY = Math.PI / 2;
  */
 export const CAR_CONFIG: CarTuningConfig = {
   name: 'C63 AMG · Balanced',
-  mass: 1650, // kg
+  mass: 1200, // kg (proven sports-car mass)
   wheelRadius: 0.34, // m
-  suspensionRestLength: 0.44, // m
-  maxSuspensionTravel: 0.3, // m
-  suspensionStiffness: 28, // mass-normalized spring stiffness
-  suspensionCompression: 4.4, // compression damping
-  suspensionRelaxation: 4.8, // rebound damping
+  suspensionRestLength: 0.42, // m (reduced so car rests cleanly on tires, never sunk or floating)
+  maxSuspensionTravel: 0.24, // m (tight sports-car stroke)
+  suspensionStiffness: 52, // firmer sports-car spring rate to kill boat lean
+  suspensionCompression: 11.5, // firm compression damping
+  suspensionRelaxation: 12.5, // firm rebound damping
   maxSuspensionForce: 22000, // N
-  frontTireFriction: 2.35, // front slip traction
-  rearTireFriction: 2.05, // rear slip traction (allows lively AMG balance)
-  frontSideFrictionStiffness: 2.2, // front lateral grip multiplier
-  rearSideFrictionStiffness: 1.95, // rear lateral grip multiplier
-  engineForce: 4800, // N per rear wheel
-  reverseForce: 2900, // N per rear wheel
-  brakeForce: 165, // braking impulse per wheel
-  handbrakeForce: 280, // rear handbrake locking impulse
-  maxSteeringAngle: 0.52, // radians (~30 deg)
+  frontTireFriction: 2.8, // high grip by default
+  rearTireFriction: 2.7, // high grip by default (never spins out on light taps)
+  driftRearTireFriction: 0.95, // rear longitudinal slip while DRIFT toggle is ON
+  frontSideFrictionStiffness: 3.1, // front lateral grip multiplier
+  rearSideFrictionStiffness: 2.9, // high rear lateral grip by default
+  driftRearSideFrictionStiffness: 0.6, // rear sideways friction while DRIFT toggle is ON
+  engineForce: 3800, // N per rear wheel (scaled cleanly for 1200 kg)
+  reverseForce: 2400, // N per rear wheel
+  brakeForce: 185, // braking impulse per wheel
+  handbrakeForce: 260, // rear handbrake locking impulse
+  maxSteeringAngle: 0.37, // radians (~21 deg)
   steeringResponse: 15.0, // legacy fallback
   steeringRampSeconds: 0.2, // legacy fallback
   steeringLerpFactor: 0.1, // analog steering drag per 60 Hz step (current += (target - current) * 0.1)
   downforce: 2.6, // aerodynamic downforce coeff (N / (m/s)^2)
-  linearDamping: 0.08, // aerodynamic drag
-  angularDamping: 0.72, // pitch/roll/yaw stability
+  linearDamping: 0.14, // subtle linear damping to calm idle micro-jitter
+  angularDamping: 1.25, // stronger angular damping to prevent bounce/spinout
   centerOfMassOffset: { x: 0, y: -0.1, z: 0.05 }, // m relative to collider center
+  physicsCenterOfMassOffset: { x: 0, y: -0.5, z: 0.05 }, // low planted sports-car COM in body local space
   wheelPositions: [
     // Front wheels = steering (toward -Z)
     { id: 'fl', isFront: true, isSteer: true, isDrive: false, xFactor: -0.82, yOffset: 0.0, zFactor: -0.6 },
@@ -119,6 +126,7 @@ export interface WorldTelemetry {
   carReady: boolean;
   cameraFov: number;
   cameraYawOffset: number;
+  driftMode: boolean;
 }
 
 export interface WorldController {
@@ -128,6 +136,8 @@ export interface WorldController {
   resetView(): void;
   resetCar(): void;
   setTouchInput(partial: Partial<DrivingInputState>): void;
+  setDriftMode(enabled: boolean): void;
+  unlockAudio(): void;
   getStateSnapshot(): {
     gridVisible: boolean;
     axesVisible: boolean;
@@ -137,6 +147,7 @@ export interface WorldController {
     carReady: boolean;
     cameraFov: number;
     cameraYawOffset: number;
+    driftMode: boolean;
   };
   dispose(): void;
 }
@@ -323,6 +334,7 @@ export async function createRacingBaseWorld({
   let lastLookInteractionMs = 0;
 
   const onCanvasPointerDown = (event: PointerEvent) => {
+    engineAudio.unlock();
     if (activeLookPointerId !== null) return;
     if (event.pointerType === 'mouse' && event.button !== 0) return;
     activeLookPointerId = event.pointerId;
@@ -400,6 +412,7 @@ export async function createRacingBaseWorld({
   const _steerQuat = new THREE.Quaternion();
   const _wheelLocalFallback = new THREE.Vector3();
   const _wheelHardPointTmp = { x: 0, y: 0, z: 0 };
+  const _wheelContactTmp = { x: 0, y: 0, z: 0 };
   const _smokeEmitPoints: Array<{ x: number; y: number; z: number }> = [
     { x: 0, y: 0.08, z: 0 },
     { x: 0, y: 0.08, z: 0 },
@@ -441,6 +454,8 @@ export async function createRacingBaseWorld({
       resetView: () => undefined,
       resetCar: () => undefined,
       setTouchInput: () => undefined,
+      setDriftMode: () => undefined,
+      unlockAudio: () => undefined,
       getStateSnapshot: () => ({
         gridVisible: true,
         axesVisible: true,
@@ -450,6 +465,7 @@ export async function createRacingBaseWorld({
         carReady: false,
         cameraFov: CAR_CONFIG.baseFov,
         cameraYawOffset: 0,
+        driftMode: false,
       }),
       dispose: () => undefined,
     };
@@ -681,8 +697,8 @@ export async function createRacingBaseWorld({
   scene.add(contactShadowMesh);
   const _shadowEuler = new THREE.Euler(0, 0, 0, 'YXZ');
 
-  // Pooled drifting tire smoke emitted behind rear wheel contact patches
-  const tireSmoke = createTireSmokeSystem(84);
+  // Pooled drifting tire smoke emitted behind rear wheel contact patches (tamed subtle trail)
+  const tireSmoke = createTireSmokeSystem(48);
   scene.add(tireSmoke.group);
 
   // Set 2 + Set 3: Car GLB loading + DynamicRayCastVehicleController physics
@@ -702,7 +718,15 @@ export async function createRacingBaseWorld({
   let currentSteeringValue = 0; // analog steering normalized [-1, 1]
   let currentSpeedMs = 0;
   let currentDirectionLabel: 'N' | 'D' | 'R' = 'N';
+  let driftMode = false;
   let carSlowTimer: number | null = null;
+
+  // Web Audio API engine sound loop (unlocks on first gesture, master gain 0.5)
+  const engineAudio = createEngineAudioController(import.meta.env.BASE_URL, 0.5);
+  const onFirstGestureUnlock = () => {
+    engineAudio.unlock();
+  };
+  window.addEventListener('pointerdown', onFirstGestureUnlock, { passive: true });
 
   // Syncs all 4 detached Three.js wheel rigs directly from Rapier DynamicRayCastVehicleController
   const syncDetachedWheels = (dt: number) => {
@@ -722,20 +746,35 @@ export async function createRacingBaseWorld({
 
     for (const wheel of detachedWheels) {
       const idx = wheel.index;
+      const inContact = vehicleController.wheelIsInContact(idx);
+      const contactPoint = inContact
+        ? vehicleController.wheelContactPoint(idx, _wheelContactTmp)
+        : null;
       const hardPoint = vehicleController.wheelHardPoint(idx, _wheelHardPointTmp);
       const suspLen =
         vehicleController.wheelSuspensionLength(idx) ?? CAR_CONFIG.suspensionRestLength;
       const steerAngle = wheel.isFront ? (vehicleController.wheelSteering(idx) ?? 0) : 0;
 
-      if (hardPoint) {
-        // Keep horizontal X/Z flush with the GLB's sculpted fender arches while driving
-        // vertical wheel travel directly from Rapier's dynamic suspension compression.
-        const radiusAdjust = CAR_CONFIG.wheelRadius - wheel.radius;
-        _wheelLocalFallback
-          .set(wheel.localHubCenter.x, -suspLen - radiusAdjust, wheel.localHubCenter.z)
-          .applyQuaternion(_carQuat)
-          .add(_carPos);
-        wheel.root.position.copy(_wheelLocalFallback);
+      // Keep horizontal X/Z flush with the GLB's sculpted fender arches
+      _wheelLocalFallback
+        .set(wheel.localHubCenter.x, 0, wheel.localHubCenter.z)
+        .applyQuaternion(_carQuat)
+        .add(_carPos);
+
+      if (contactPoint) {
+        // Lock visual wheel Y strictly to Rapier's raycast hit point + wheel radius
+        wheel.root.position.set(
+          _wheelLocalFallback.x,
+          Math.max(wheel.radius, contactPoint.y + wheel.radius),
+          _wheelLocalFallback.z,
+        );
+      } else if (hardPoint) {
+        // Airborne fallback: track exact raycast hardpoint minus suspension length
+        wheel.root.position.set(
+          _wheelLocalFallback.x,
+          Math.max(wheel.radius, hardPoint.y - suspLen),
+          _wheelLocalFallback.z,
+        );
       } else {
         _wheelLocalFallback
           .set(
@@ -745,6 +784,7 @@ export async function createRacingBaseWorld({
           )
           .applyQuaternion(_carQuat)
           .add(_carPos);
+        _wheelLocalFallback.y = Math.max(wheel.radius, _wheelLocalFallback.y);
         wheel.root.position.copy(_wheelLocalFallback);
       }
 
@@ -864,6 +904,10 @@ export async function createRacingBaseWorld({
       return;
     }
 
+    if (pressed) {
+      engineAudio.unlock();
+    }
+
     switch (event.code) {
       case 'KeyW':
       case 'ArrowUp':
@@ -888,6 +932,14 @@ export async function createRacingBaseWorld({
       case 'KeyR':
         if (pressed && !event.repeat) {
           resetCarToOrigin();
+        }
+        break;
+      case 'Digit1':
+      case 'Digit2':
+      case 'Digit3':
+        if (pressed && !event.repeat) {
+          const slot = Number(event.code.replace('Digit', '')) as EngineSoundSlot;
+          engineAudio.setSlot(slot);
         }
         break;
       default:
@@ -937,7 +989,8 @@ export async function createRacingBaseWorld({
 
       const size = (carGroup.userData.size as THREE.Vector3) ?? new THREE.Vector3(2, 1.4, 4.6);
       const geom = deriveChassisGeometry(size, CAR_CONFIG);
-      spawnCenterY = geom.spawnCenterY;
+      // Slight spawn lift so the car settles cleanly onto its tires instead of starting buried
+      spawnCenterY = geom.spawnCenterY + 0.025;
 
       // 1. Dynamic rigid body + cuboid collider sized from the car's Box3
       const bodyDesc = RAPIER.RigidBodyDesc.dynamic()
@@ -951,17 +1004,33 @@ export async function createRacingBaseWorld({
         .setCanSleep(false);
 
       const body = world.createRigidBody(bodyDesc);
-      const colliderDesc = RAPIER.ColliderDesc.cuboid(
-        geom.colliderHalfExtents.x,
-        geom.colliderHalfExtents.y,
-        geom.colliderHalfExtents.z,
-      )
+      const hx = geom.colliderHalfExtents.x;
+      const hy = geom.colliderHalfExtents.y;
+      const hz = geom.colliderHalfExtents.z;
+      const w = hx * 2;
+      const h = hy * 2;
+      const l = hz * 2;
+      const m = CAR_CONFIG.mass;
+      // Cuboid principal inertia tensor; slightly stiffened Z roll inertia fights boat lean
+      const principalInertia = {
+        x: (m / 12) * (h * h + l * l),
+        y: (m / 12) * (w * w + l * l),
+        z: (m / 12) * (w * w + h * h) * 1.45,
+      };
+      // Keep collision box safely lifted off the tarmac while planting physics COM at y = -0.5
+      const targetLocalCom = CAR_CONFIG.physicsCenterOfMassOffset ?? { x: 0, y: -0.5, z: 0.05 };
+      const comInColliderSpace = {
+        x: targetLocalCom.x - geom.colliderLocalOffset.x,
+        y: targetLocalCom.y - geom.colliderLocalOffset.y,
+        z: targetLocalCom.z - geom.colliderLocalOffset.z,
+      };
+      const colliderDesc = RAPIER.ColliderDesc.cuboid(hx, hy, hz)
         .setTranslation(
           geom.colliderLocalOffset.x,
           geom.colliderLocalOffset.y,
           geom.colliderLocalOffset.z,
         )
-        .setMass(CAR_CONFIG.mass)
+        .setMassProperties(m, comInColliderSpace, principalInertia, { x: 0, y: 0, z: 0, w: 1 })
         .setFriction(0.6)
         .setRestitution(0.0);
       world.createCollider(colliderDesc, body);
@@ -1126,6 +1195,7 @@ export async function createRacingBaseWorld({
       carReady: Boolean(chassisBody && vehicleController),
       cameraFov: Number(camera.fov.toFixed(1)),
       cameraYawOffset: Number(cameraYawOffset.toFixed(3)),
+      driftMode,
     });
   };
 
@@ -1174,6 +1244,14 @@ export async function createRacingBaseWorld({
     );
     const steeringAngleRad = currentSteeringValue * CAR_CONFIG.maxSteeringAngle;
 
+    const rearDriftActive = driftMode || input.handbrake;
+    const rearSideFriction = rearDriftActive
+      ? (CAR_CONFIG.driftRearSideFrictionStiffness ?? 0.6)
+      : CAR_CONFIG.rearSideFrictionStiffness;
+    const rearLongFriction = rearDriftActive
+      ? (CAR_CONFIG.driftRearTireFriction ?? 0.95)
+      : CAR_CONFIG.rearTireFriction;
+
     CAR_CONFIG.wheelPositions.forEach((spec, index) => {
       if (spec.isSteer) {
         vehicleController!.setWheelSteering(index, steeringAngleRad);
@@ -1185,6 +1263,10 @@ export async function createRacingBaseWorld({
         index,
         spec.isFront ? cmd.frontBrake : cmd.rearBrake,
       );
+      if (!spec.isFront) {
+        vehicleController!.setWheelSideFrictionStiffness(index, rearSideFriction);
+        vehicleController!.setWheelFrictionSlip(index, rearLongFriction);
+      }
     });
 
     // Apply aerodynamic downforce & anti-roll stabilization so the car never tips onto two wheels
@@ -1199,8 +1281,8 @@ export async function createRacingBaseWorld({
     const av = chassisBody.angvel();
     _antiRollQuat.set(br.x, br.y, br.z, br.w);
     _antiRollEuler.setFromQuaternion(_antiRollQuat, 'YXZ');
-    const maxPhysRoll = (8 * Math.PI) / 180;
-    const maxPhysPitch = (6 * Math.PI) / 180;
+    const maxPhysRoll = (3.5 * Math.PI) / 180;
+    const maxPhysPitch = (3.0 * Math.PI) / 180;
     if (
       Math.abs(_antiRollEuler.z) > maxPhysRoll ||
       Math.abs(_antiRollEuler.x) > maxPhysPitch
@@ -1217,7 +1299,7 @@ export async function createRacingBaseWorld({
         },
         true,
       );
-      chassisBody.setAngvel({ x: av.x * 0.4, y: av.y, z: av.z * 0.4 }, true);
+      chassisBody.setAngvel({ x: av.x * 0.35, y: av.y, z: av.z * 0.35 }, true);
     }
 
     const antiRollLocal = computeAntiRollTorque({
@@ -1225,6 +1307,10 @@ export async function createRacingBaseWorld({
       pitchRad: _antiRollEuler.x,
       angvelX: av.x,
       angvelZ: av.z,
+      rollStiffness: 60000,
+      rollDamping: 11500,
+      pitchStiffness: 24000,
+      pitchDamping: 6500,
     });
     _antiRollTorqueWorld
       .set(antiRollLocal.x, 0, antiRollLocal.z)
@@ -1287,19 +1373,22 @@ export async function createRacingBaseWorld({
       prevForwardSpeedMs = actualForwardSpeedMs;
 
       // Spring-damper visual body roll & pitch pivoted at center of mass
-      // (clamped: roll +/-3.5 deg, pitch +1 deg accel / -2 deg brake)
+      // (taut sports-car stance: roll +/-1.4 deg, pitch +0.6 deg accel / -1.2 deg brake)
       if (bodyTiltGroup) {
+        const DEG = Math.PI / 180;
         const tiltTargets = computeBodyTiltTargets({
           steeringNormalized: currentSteeringValue,
           forwardSpeedMs: actualForwardSpeedMs,
           forwardAccelMs2,
           yawRateRadS: angvel.y,
+          maxRollRad: 1.4 * DEG,
+          maxAccelPitchRad: 0.6 * DEG,
+          maxBrakePitchRad: 1.2 * DEG,
         });
-        bodyRollSpring = stepSpringDamper(bodyRollSpring, tiltTargets.rollZ, safeDt, 72, 13);
-        bodyPitchSpring = stepSpringDamper(bodyPitchSpring, tiltTargets.pitchX, safeDt, 82, 14);
-        const DEG = Math.PI / 180;
-        const clampedRoll = Math.max(-3.5 * DEG, Math.min(3.5 * DEG, bodyRollSpring.value));
-        const clampedPitch = Math.max(-2.0 * DEG, Math.min(1.0 * DEG, bodyPitchSpring.value));
+        bodyRollSpring = stepSpringDamper(bodyRollSpring, tiltTargets.rollZ, safeDt, 110, 18);
+        bodyPitchSpring = stepSpringDamper(bodyPitchSpring, tiltTargets.pitchX, safeDt, 100, 16);
+        const clampedRoll = Math.max(-1.4 * DEG, Math.min(1.4 * DEG, bodyRollSpring.value));
+        const clampedPitch = Math.max(-1.2 * DEG, Math.min(0.6 * DEG, bodyPitchSpring.value));
         bodyRollSpring.value = clampedRoll;
         bodyPitchSpring.value = clampedPitch;
         bodyTiltGroup.rotation.set(clampedPitch, 0, clampedRoll);
@@ -1311,7 +1400,7 @@ export async function createRacingBaseWorld({
         linvel,
         forwardWorld: _carForwardWorld,
         rightWorld: _carRightWorld,
-        handbrake: driftInput.handbrake,
+        handbrake: driftMode || driftInput.handbrake,
       });
       if (detachedWheels.length >= 4) {
         const rlPos = detachedWheels[2].root.position;
@@ -1334,6 +1423,7 @@ export async function createRacingBaseWorld({
       // Constant ~60 deg vertical FOV, max +6% pullback so apparent car size stays ~38-40%
       _carEuler.setFromQuaternion(_carQuat, 'YXZ');
       const speedKmh = formatSpeedKmh(currentSpeedMs);
+      engineAudio.update(speedKmh, driftInput.throttle, safeDt);
 
       const idleSeconds = (nowMs - lastLookInteractionMs) / 1000;
       if (activeLookPointerId === null && idleSeconds > 2.0 && speedKmh > 6) {
@@ -1448,10 +1538,20 @@ export async function createRacingBaseWorld({
       cameraPitchOffset = 0;
     },
     resetCar() {
+      engineAudio.unlock();
       resetCarToOrigin();
     },
     setTouchInput(partial: Partial<DrivingInputState>) {
+      engineAudio.unlock();
       Object.assign(touchInput, partial);
+    },
+    setDriftMode(enabled: boolean) {
+      engineAudio.unlock();
+      driftMode = enabled;
+      emitTelemetry(performance.now(), true);
+    },
+    unlockAudio() {
+      engineAudio.unlock();
     },
     getStateSnapshot() {
       return {
@@ -1463,10 +1563,13 @@ export async function createRacingBaseWorld({
         carReady: Boolean(chassisBody && vehicleController),
         cameraFov: Number(camera.fov.toFixed(1)),
         cameraYawOffset: Number(cameraYawOffset.toFixed(3)),
+        driftMode,
       };
     },
     dispose() {
       disposed = true;
+      engineAudio.dispose();
+      window.removeEventListener('pointerdown', onFirstGestureUnlock);
       if (carSlowTimer !== null) {
         window.clearTimeout(carSlowTimer);
         carSlowTimer = null;
